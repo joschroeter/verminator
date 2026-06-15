@@ -72,15 +72,10 @@ class RunLayout:
     def golden_build(self) -> Path:
         """01_golden/build/ - Verilator build outputs (e.g. obj_dir/)"""
         return self.golden / "build"
-    
-    @property
-    def golden_waves(self) -> Path:
-        """01_golden/waves/ - Golden waveform output"""
-        return self.golden / "waves"
-    
+
     # ------------------------------------------------------------------
     # Sub-directories inside 02_generate/
-    # ------------------------------------------------------------------
+    # ------------------------------------------e------------------------
     @property
     def generate_vlt(self) -> Path:
         """02_generate/vlt/ - Generated .vlt config files"""
@@ -122,7 +117,7 @@ class RunLayout:
             If an unknown phase name is given.
         """
         phase_dirs: dict[str, list[Path]] = {
-            "golden": [self.golden, self.golden_build, self.golden_waves],
+            "golden": [self.golden, self.golden_build],
             "generate": [self.generate, self.generate_vlt, self.generate_cpp],
             "hooked": [self.hooked, self.hooked_build],
             "simulation": [self.simulation],
@@ -148,16 +143,23 @@ class RunLayout:
  
     def simulation_run_dir(self, run_id: str | int) -> Path:
         """
-        Return the sub-directory for a single FI simulation run.
- 
-        The C++ binary will write its outputs here.
- 
+        Return the sub-directory for a single simulation run.
+
+        Works for both FI runs (e.g. "run_0042") and the golden run ("golden").
+
         Example
         -------
             layout.simulation_run_dir("run_0042")
             # → <base_dir>/04_simulation/run_0042
+            layout.simulation_run_dir("golden")
+            # → <base_dir>/04_simulation/golden
         """
         return self.simulation / str(run_id)
+
+    @property
+    def simulation_golden(self) -> Path:
+        """04_simulation/golden/ – Golden run waveform and perf output."""
+        return self.simulation / "golden"
  
     def _all_dirs(self) -> list[Path]:
         return [

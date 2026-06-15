@@ -95,8 +95,10 @@ def _build_hooked_cmd(
             "--trace-fst" if sim.waveform.format.value == "fst" else "--trace"
         )
     
-    # User-provided Verilator flags (same as golden)
+    # User-provided Verilator & C++flags
     cmd.extend(hw.verilator_flags)
+    if hw.c_flags:
+        cmd.extend(["-CFLAGS", " ".join(hw.c_flags)])
 
     # Add --timing if not already present in user flags
     if "--timing" not in hw.verilator_flags:

@@ -87,6 +87,10 @@ class HWInput(BaseModel):
         default_factory=list,
         description="Extra flags forwarded verbatim to the Verilator invocation.",
     )
+    c_flags: list[str] = Field(
+        default_factory=list,
+        description="Extra flags forwarded verbatim to the C++ compiler for the Verilator build.",
+    )
  
     @field_validator("design_files", "sim_files", "vlt_files", mode="before")
     @classmethod
@@ -189,17 +193,70 @@ class FaultTarget(BaseModel):
         return self.name or self.path
 
 # ---------------------------------------------------------------------------
+# Simulation – Fault Injection – Combination (multi-signal)
+# ---------------------------------------------------------------------------
+class CombinationSignal(BaseModel):
+    """One signal inside a multi-signal fault injection target combination."""
+    path: str = Field(
+        ...,
+        description="Hierarchical DUT path of the signal.",
+    )
+    fault_type: FaultType = Field(
+        ...,
+        description="Fault type to inject into this signal in the combination.",
+    )
+    width: Annotated[int, Field(ge=1)] | None = Field(
+        default=None,
+        description="Bit width. Inherited from a matching target if omitted.",
+    )
+    sv_type: SVType | None = Field(
+        default=None,
+        description="SV type. Inherited from a matching target if omitted.",
+    )
+    time_windows: list[TimeWindow] = Field(
+        default_factory=list,
+        description="Restrict injection to these cycle ranges. Empty = whole sim.",
+    )
+
+class FaultCombination(BaseModel):
+    """
+    A multi-signal fault: two or more signals injected simultaneously
+    in a single run, each with its own fault_type.
+    """
+    name: str | None = Field(
+        default=None,
+        description="Human-readable label used in reports.",
+    )
+    signals: list[CombinationSignal] = Field(
+        ...,
+        min_length=2,
+        description="Two or more signals injected simultaneously in one run.",
+    )
+
+    @property
+    def label(self) -> str:
+        if self.name:
+            return self.name
+        return "+".join(s.path.split(".")[-1] for s in self.signals)
+
+# ---------------------------------------------------------------------------
 # Simulation – Fault Injection
 # ---------------------------------------------------------------------------
 class FaultInjectionConfig(BaseModel):
     depth: FaultDepth = FaultDepth.MINIMAL
     targets: list[FaultTarget] = Field(default_factory=list)
+    combinations: list[FaultCombination] = Field(
+        default_factory=list,
+        description="Multi-signal fault combinations (custom depth only).",
+    )
  
     @model_validator(mode="after")
     def _targets_required_for_custom(self) -> FaultInjectionConfig:
-        if self.depth == FaultDepth.CUSTOM and not self.targets:
+        if self.depth == FaultDepth.CUSTOM and not self.targets and not self.combinations:
             raise ValueError(
-                "depth='custom' requires at least one [[simulation.fault_injection.targets]] entry"
+                "depth='custom' requires at least one "
+                "[[simulation.fault_injection.targets]] or "
+                "[[simulation.fault_injection.combinations]] entry."
             )
         return self
 

@@ -23,8 +23,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
+import time
 import typer
 
+from verminator.analysis.perf import build_perf_summary
 from verminator.config.loader import load_config
 from verminator.config.models import VerminatorConfig
 from verminator.setup.output_layout import RunLayout
@@ -148,7 +150,7 @@ def run(
     # Step 2: Generate
     # -----------------------------------------------------------------------
     typer.echo("\n[2/4] Generating instrumentation files ...")
-    vlt_result = generate_vlt(cfg, layout)
+    vlt_result = generate_vlt(cfg, layout, campaign)
     if not vlt_result.success:
         _abort("VLT generation failed", vlt_result.errors)
     fm_result = generate_fault_model(cfg, layout, vlt_result, campaign)
@@ -162,14 +164,16 @@ def run(
     # Step 3: Hooked Build
     # -----------------------------------------------------------------------
     typer.echo("\n[3/4] Building instrumented binary ...")
+    t_compile = time.time()
     hooked_result = build_hooked(cfg, layout, vlt_result, fm_result, wrapper_result)
     if not hooked_result.success:
         _abort("Hooked build failed", hooked_result.errors)
+    compile_time_s = time.time() - t_compile
     
     # -----------------------------------------------------------------------
-    # Step 4: FI Campaign
+    # Step 4: Sim Campaign
     # -----------------------------------------------------------------------
-    typer.echo("\n[4/4] Running fault injection campaign ...")
+    typer.echo("\n[4/4] Running simulation campaign ...")
     campaign_result = run_campaign(
         cfg, layout, campaign, hooked_result,
         max_workers=jobs,
@@ -185,6 +189,13 @@ def run(
         )
         raise typer.Exit(1)
     
+    build_perf_summary(
+        layout=layout,
+        config_name=str(config),
+        compile_time_s=compile_time_s,
+        timeout_cycles=cfg.simulation.timeout_cycles,
+    )
+
     typer.echo("[verminator] Done.")
 
 @app.command()

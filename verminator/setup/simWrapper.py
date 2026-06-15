@@ -1,38 +1,31 @@
 """
-verminator.setup.simWrapper_gen
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Generates sim_main.cpp and optionally driver.cpp.
- 
-cpp_mode behaviour
-------------------
-auto
-    Verminator generates both sim_main.cpp AND a driver.cpp template.
-    The template contains drive_simulation() with a minimal clock loop.
-    The user fills in the signal stimulus.
- 
-cpp_driven
-    User provides driver.cpp containing:
-        void drive_simulation(V<top>* dut, VerilatedContext* ctx, uint64_t max_time);
-    Verminator generates only sim_main.cpp.
- 
-sv_driven
-    SystemVerilog TB drives the simulation via eventsPending()/nextTimeSlot().
-    No driver.cpp needed. Verminator generates only sim_main.cpp with an
-    event-driven loop instead of calling drive_simulation().
- 
-sim_main.cpp structure (all modes)
------------------------------------
-    int main() {
-        // ── Golden Run ──────────────────────────────
-        // DPIHOOK_PATH NOT set → hooks inactive
-        { init dut; open trace → 01_golden/waves/; simulate; close trace; }
- 
-        // ── FI Runs ─────────────────────────────────
-        // DPIHOOK_PATH set per run → hooks active
-        for each FaultRun:
-        { init dut; set DPIHOOK_PATH; open trace → 04_simulation/run_NNNN/; simulate; close; }
-    }
- 
+verminator.setup.simWrapper
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Generates sim_main.cpp with a compact, data-driven run dispatcher.
+
+Design (Model B)
+----------------
+A static table ``RUNS`` holds, for every run, the list of hooks
+(case_id + signal path). Each entry can have ONE hook (single-signal run)
+or SEVERAL hooks (combination run – multiple signals injected at once).
+
+    run_golden(argc, argv)          – golden reference run
+    run_one(argc, argv, run_idx)    – executes RUNS[run_idx]
+
+main() dispatches on CLI args:
+    --golden-only      → run_golden only
+    --run N            → run_one(N)               (used by pool.py, parallel)
+    (no args)          → golden + every run in sequence (single process)
+
+This keeps the generated file small regardless of campaign size (the table
+is data, not code) so compile time stays roughly constant.
+
+tb_mode behaviour
+-----------------
+auto        Verminator generates sim_main.cpp AND a driver.cpp template.
+cpp_driven  User provides driver.cpp with drive_simulation().
+sv_driven   SV TB drives everything; sim_main.cpp uses an event loop.
+
 Output
 ------
     02_generate/cpp/sim_main.cpp
@@ -45,310 +38,296 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from verminator.config.models import TbMode, VerminatorConfig, WaveformFormat
+from verminator.runners.campaign import Campaign
 from verminator.setup.output_layout import RunLayout
-from verminator.runners.campaign import Campaign, FaultRun
+
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Trace helpers
 # ---------------------------------------------------------------------------
 def _trace_cls(fmt: WaveformFormat) -> str:
     return "VerilatedFstC" if fmt == WaveformFormat.FST else "VerilatedVcdC"
- 
+
+
 def _trace_ext(fmt: WaveformFormat) -> str:
     return "fst" if fmt == WaveformFormat.FST else "vcd"
- 
+
+
 def _trace_include(fmt: WaveformFormat) -> str:
     hdr = "verilated_fst_c.h" if fmt == WaveformFormat.FST else "verilated_vcd_c.h"
     return f"#include <{hdr}>"
- 
-def _dpihook_init(run: FaultRun, hook_idx: int, indent: str = "    ") -> list[str]:
-    """
-    Render DPIHOOK_PATH and DPIHOOK_CASE_ID initialisation for one FaultRun.
 
-    hook_index is the position of this signal in the multimap (0-based),
-    used to index into DPIHOOK_PATH[][].
-    DPIHOOK_CASE_ID is set to run.run_idx so faultModel.cpp selects the
-    correct case (signal × fault_type combination).
-    """
-    parts = run.target.path.split(".")[1:]   # skip top module name
+
+# ---------------------------------------------------------------------------
+# Simulation loop / drive call
+# ---------------------------------------------------------------------------
+def _sim_body(cfg: VerminatorConfig, wf_enabled: bool, indent: str = "    ") -> list[str]:
+    """The simulation driving statements for one run."""
+    if cfg.simulation.tb_mode == TbMode.SV_DRIVEN:
+        return [
+            f"{indent}while (VL_LIKELY(!ctx->gotFinish())) {{",
+            f"{indent}    dut->eval();",
+            f"{indent}    if (!dut->eventsPending()) break;",
+            f"{indent}    ctx->time(dut->nextTimeSlot());",
+            f"{indent}}}",
+        ]
+    # auto / cpp_driven → call user drive_simulation()
+    cycles = cfg.simulation.timeout_cycles
+    if wf_enabled:
+        return [f"{indent}drive_simulation(dut.get(), ctx.get(), tracep.get(), {cycles}ULL);"]
+    return [f"{indent}drive_simulation(dut.get(), ctx.get(), {cycles}ULL);"]
+
+
+# ---------------------------------------------------------------------------
+# RUNS table
+# ---------------------------------------------------------------------------
+def _render_runs_table(campaign: Campaign) -> list[str]:
+    """Render the static RUNS table: a vector of vectors of HookSpec."""
     lines = [
-        f"{indent}// {run.run_id}: {run.target.path} - {run.fault_type.value}",
-        f"{indent}{{{run.run_idx}, {{",
+        "// One entry per run. Each run has 1+ hooks (case_id + path parts).",
+        "struct HookSpec { int case_id; std::vector<std::string> path; };",
+        "static const std::vector<std::vector<HookSpec>> RUNS = {",
     ]
-    for i, p in enumerate(parts):
-        comma = "," if i < len(parts) - 1 else ""
-        lines.append(f'{indent}    "{p}"{comma}')
-    lines.append(f"{indent}}}}},")
+    for run in campaign:
+        hook_strs = []
+        for h in run.hooks:
+            parts = ", ".join(f'"{p}"' for p in h.path_parts)
+            hook_strs.append(f"{{{h.case_id}, {{{parts}}}}}")
+        joined = ", ".join(hook_strs)
+        kind = "combo" if run.is_combination else "single"
+        lines.append(f"    {{{joined}}},  // {run.run_id} ({kind}) {run.label}")
+    lines.append("};")
+    lines.append("")
     return lines
 
-# ---------------------------------------------------------------------------
-# Simulation loop snippets
-# ---------------------------------------------------------------------------
-def _cpp_driven_loop(max_time: int, wf: bool, indent: str = "    ") -> list[str]:
-    if wf:
-        return [
-            f"{indent}drive_simulation(dut.get(), ctx.get(), tracep.get(), {max_time}ULL);",
-        ]
-    return [
-        f"{indent}drive_simulation(dut.get(), ctx.get(), {max_time}ULL);",
-    ]
- 
-def _sv_driven_loop(indent: str = "    ") -> list[str]:
-    return [
-        f"{indent}while (VL_LIKELY(!ctx->gotFinish())) {{",
-        f"{indent}    dut->eval();",
-        f"{indent}    if (!dut->eventsPending()) break;",
-        f"{indent}    ctx->time(dut->nextTimeSlot());",
-        f"{indent}}}",
-    ]
- 
-def _sim_loop(cfg: VerminatorConfig, indent: str = "    ") -> list[str]:
-    if cfg.simulation.tb_mode == TbMode.SV_DRIVEN:
-        return _sv_driven_loop(indent)
-    return _cpp_driven_loop(cfg.simulation.timeout_cycles, cfg.simulation.waveform.enabled, indent)
 
 # ---------------------------------------------------------------------------
-# Run block renderer
+# run_golden()
 # ---------------------------------------------------------------------------
-def _render_run_block(
-        run: FaultRun | None,
-        top: str,
-        cfg: VerminatorConfig,
-        trace_path: str,
-        is_golden: bool,
-) -> list[str]:
-    """
-    Render one simulation block (golden or FI run).
- 
-    Parameters
-    ----------
-    run:
-        FaultRun for FI blocks, None for the golden block.
-    top:
-        Top module name.
-    cfg:
-        Full config.
-    trace_path:
-        Absolute path string for the waveform output file.
-    is_golden:
-        True for the golden block (no DPIHOOK_PATH, label = "golden").
-    """
+def _render_run_golden(top: str, cfg: VerminatorConfig, layout: RunLayout) -> list[str]:
     wf = cfg.simulation.waveform
-    fmt = wf.format
-    label = "golden" if is_golden else run.run_id
+    wf_enabled = wf.enabled
+    fmt = wf.format if wf_enabled else WaveformFormat.FST
+    golden_dir = str(layout.simulation_run_dir("golden").resolve())
 
     lines = [
-        f"    // {'─'*60}",
-        f"    // {'Golden Run' if is_golden else run.run_id + '  target=' + run.target.label + '  fault=' + run.fault_type.value}",
-        f"    // {'─'*60}",
-        f"    {{",
-        f"        auto ctx = std::make_unique<VerilatedContext>();",
-        f"        ctx->debug(0);",
-        f"        ctx->commandArgs(argc, argv);",
-        f"        auto dut = std::make_unique<V{top}>(ctx.get(), \"{top.upper()}\");",
-        f"",
+        "void run_golden(int argc, char** argv) {",
+        "    auto _t_start = std::chrono::steady_clock::now();",
+        "    auto ctx = std::make_unique<VerilatedContext>();",
+        "    ctx->debug(0);",
+        "    ctx->commandArgs(argc, argv);",
+        f'    auto dut = std::make_unique<V{top}>(ctx.get(), "{top.upper()}");',
+        "",
     ]
 
-    # DPIHOOK – only for FI runs (multimap style, set in caller)
-    # The multimap and DPIHOOK setup is rendered outside individual blocks
-    # for FI runs – this block just calls drive_simulation / event loop
-
-    # Trace setup
-    if wf.enabled:
+    if wf_enabled:
         tc = _trace_cls(fmt)
         ext = _trace_ext(fmt)
         lines += [
-            f"        ctx->traceEverOn(true);",
-            f"        auto tracep = std::make_unique<{tc}>();",
-            f"        dut->trace(tracep.get(), 99);",
-            f"        Verilated::mkdir(\"{Path(trace_path).parent}\");",
-            f"        tracep->open(\"{trace_path}\");",
-            f"",
+            "#if VM_TRACE",
+            "    ctx->traceEverOn(true);",
+            f"    auto tracep = std::make_unique<{tc}>();",
+            "    dut->trace(tracep.get(), 99);",
+            f'    Verilated::mkdir("{golden_dir}");',
+            f'    tracep->open("{golden_dir}/trace.{ext}");',
+            "#endif",
+            "",
         ]
 
-    # Simulation loop
-    lines += _sim_loop(cfg, indent="        ")
-    lines.append("")
-    lines.append(f"        dut->final();")
+    lines += _sim_body(cfg, wf_enabled, indent="    ")
+    lines += ["", "    dut->final();"]
 
-    # Trace teardown
-    if wf.enabled:
-        lines += [
-            f"        tracep->close();",
-        ]
- 
+    if wf_enabled:
+        lines += ["#if VM_TRACE", "    tracep->close();", "#endif"]
+
     lines += [
-        f"        std::cout << \"[verminator] {label} done\\n\";",
-        f"    }}",
-        f"",
+        "    // Performance data",
+        "    {",
+        "        auto _t_end = std::chrono::steady_clock::now();",
+        "        double _wall_s = std::chrono::duration<double>(_t_end - _t_start).count();",
+        f'        std::ofstream _pf("{golden_dir}/perf.json");',
+        '        _pf << "{\\n"',
+        '             << "  \\"run_id\\": \\"golden\\",\\n"',
+        '             << "  \\"sim_wall_time_s\\": " << _wall_s << ",\\n"',
+        f'             << "  \\"sim_cycles\\": {cfg.simulation.timeout_cycles}\\n"',
+        '             << "}\\n";',
+        "    }",
+        '    std::cout << "[verminator] golden done\\n";',
+        "}",
+        "",
     ]
     return lines
 
-def _render_fi_campaign(
-    campaign: "Campaign",
-    top: str,
-    cfg: "VerminatorConfig",
-    layout: "RunLayout",
-    fmt: "WaveformFormat | None",
-) -> list[str]:
-    """
-    Render the FI campaign block using a multimap for DPIHOOK setup.
 
-    The multimap maps DPIHOOK_CASE_ID (= run_idx) to the signal path.
-    Each iteration sets DPIHOOK_CASE_ID and DPIHOOK_PATH, then simulates.
-    """
+# ---------------------------------------------------------------------------
+# run_one()
+# ---------------------------------------------------------------------------
+def _render_run_one(top: str, cfg: VerminatorConfig, layout: RunLayout) -> list[str]:
     wf = cfg.simulation.waveform
+    wf_enabled = wf.enabled
+    fmt = wf.format if wf_enabled else WaveformFormat.FST
     sim_base = str(layout.simulation.resolve())
 
     lines = [
-        f"    // {'─'*60}",
-        f"    // FI Campaign: {campaign.total_runs} run(s)",
-        f"    // {'─'*60}",
-        f"    {{",
-        f"        // case_id → signal path",
-        f'        std::multimap<int, std::vector<std::string>> hook_paths = {{',
+        "void run_one(int argc, char** argv, int run_idx) {",
+        "    const auto& hooks = RUNS[run_idx];",
+        "    char _run_id[32];",
+        '    std::snprintf(_run_id, sizeof(_run_id), "run_%04d", run_idx);',
+        f'    std::string run_dir = std::string("{sim_base}") + "/" + _run_id;',
+        "",
+        "    auto _t_start = std::chrono::steady_clock::now();",
+        "    auto ctx = std::make_unique<VerilatedContext>();",
+        "    ctx->debug(0);",
+        "    ctx->commandArgs(argc, argv);",
+        f'    auto dut = std::make_unique<V{top}>(ctx.get(), "{top.upper()}");',
+        "",
+        "    // Register every hook of this run (combination = several hooks)",
+        "    {",
+        "        size_t i = 0;",
+        "        for (const auto& h : hooks) {",
+        "            dut->DPIHOOK_CASE_ID = h.case_id;",
+        "            for (size_t j = 0; j < h.path.size(); j++)",
+        "                dut->DPIHOOK_PATH[i][j] = h.path[j];",
+        "            i++;",
+        "        }",
+        "    }",
+        "",
     ]
 
-    for run in campaign:
-        parts = run.target.path.split(".")[1:]  # skip top module
-        parts_str = ", ".join(f'"{p}"' for p in parts)
-        lines.append(
-            f"            {{{run.run_idx}, {{{parts_str}}}}},"
-            f"  // {run.run_id}: {run.target.label} – {run.fault_type.value}"
-        )
-
-    lines += [
-        f"        }};",
-        f"",
-        f"        for (const auto& [case_id, path] : hook_paths) {{",
-        f"            auto ctx = std::make_unique<VerilatedContext>();",
-        f"            ctx->debug(0);",
-        f"            ctx->commandArgs(argc, argv);",
-        f'            auto dut = std::make_unique<V{top}>(ctx.get(), "{top.upper()}");',
-        f"",
-        f"            // Set fault case and signal path",
-        f"            dut->DPIHOOK_CASE_ID = case_id;",
-        f"            for (size_t j = 0; j < path.size(); j++)",
-        f"                dut->DPIHOOK_PATH[0][j] = path[j];",
-        f"",
-    ]
-
-    # Trace setup
-    if fmt is not None:
-        tc  = _trace_cls(fmt)
+    if wf_enabled:
+        tc = _trace_cls(fmt)
         ext = _trace_ext(fmt)
         lines += [
-            f"            ctx->traceEverOn(true);",
-            f"            auto tracep = std::make_unique<{tc}>();",
-            f"            dut->trace(tracep.get(), 99);",
-            f'            char _run_id_buf[32];',
-            f'            std::snprintf(_run_id_buf, sizeof(_run_id_buf), "run_%04d", case_id);',
-            f'            std::string run_dir = "{sim_base}/" + std::string(_run_id_buf);',
-            f"            Verilated::mkdir(run_dir.c_str());",
-            f'            tracep->open((run_dir + "/trace.{ext}").c_str());',
-            f"",
-        ]
-
-    # Simulation loop
-    lines += _sim_loop(cfg, indent="            ")
-    lines += [
-        f"",
-        f"            dut->final();",
-    ]
-
-    if fmt is not None:
-        lines += [
-            f"            tracep->close();",
-        ]
-
-    lines += [
-        f'            std::cout << "[verminator] " << _run_id_buf << " done\\n";',
-        f"        }}",
-        f"    }}",
-        f"",
-    ]
-
-    return lines
-
-# ---------------------------------------------------------------------------
-# Full sim_main.cpp renderer
-# ---------------------------------------------------------------------------
-def _render_sim_main(
-        cfg: VerminatorConfig,
-        campaign: Campaign,
-        layout: RunLayout,
-) -> str:
-    top = cfg.input.hw.top_module
-    wf = cfg.simulation.waveform
-    fmt = wf.format
-    mode = cfg.simulation.tb_mode
-
-    lines: list[str] = [
-        "// sim_main.cpp",
-        "// Generated by Verminator – do not edit manually.",
-        f"// tb_mode : {mode.value}",
-        f"// top      : {top}",
-        f"// runs     : 1 golden + {campaign.total_runs} FI run(s)",
-        "",
-        "#include <iostream>",
-        "#include <memory>",
-        "#include <string>",
-        "#include <vector>",
-        "#include <cstdint>",
-        "#include <verilated.h>",
-        f"#include \"V{top}.h\"",
-        "",
-    ]
-
-    if wf.enabled:
-        lines += [
-            _trace_include(fmt),
+            "#if VM_TRACE",
+            "    ctx->traceEverOn(true);",
+            f"    auto tracep = std::make_unique<{tc}>();",
+            "    dut->trace(tracep.get(), 99);",
+            "    Verilated::mkdir(run_dir.c_str());",
+            f'    tracep->open((run_dir + "/trace.{ext}").c_str());',
+            "#endif",
             "",
         ]
-    
-    # Forward-declare drive_simulation for cpp_driven / auto
-    if mode in (TbMode.CPP_DRIVEN, TbMode.AUTO):
-        if cfg.simulation.waveform.enabled:
-            lines += [
-                f"// Forward declaration for drive_simulation with trace (cpp_driven / auto mode)",
-                f"void drive_simulation(V{top}* dut, VerilatedContext* ctx, { _trace_cls(fmt) }* tracep, uint64_t max_time);",
-                "",
-            ]
-        else:
-            lines += [
-                f"// Implemented by the user in driver.cpp",
-                f"void drive_simulation(V{top}* dut, VerilatedContext* ctx, uint64_t max_time);",
-                "",
-            ]
+
+    lines += _sim_body(cfg, wf_enabled, indent="    ")
+    lines += ["", "    dut->final();"]
+
+    if wf_enabled:
+        lines += ["#if VM_TRACE", "    tracep->close();", "#endif"]
 
     lines += [
-        "int main(int argc, char** argv) {",
-        f"    std::cout << \"[verminator] Starting: 1 golden + {campaign.total_runs} FI run(s)\\n\";",
+        "    // Performance data",
+        "    {",
+        "        auto _t_end = std::chrono::steady_clock::now();",
+        "        double _wall_s = std::chrono::duration<double>(_t_end - _t_start).count();",
+        '        std::ofstream _pf(run_dir + "/perf.json");',
+        '        _pf << "{\\n"',
+        '             << "  \\"run_id\\": \\"" << _run_id << "\\",\\n"',
+        '             << "  \\"sim_wall_time_s\\": " << _wall_s << ",\\n"',
+        f'             << "  \\"sim_cycles\\": {cfg.simulation.timeout_cycles}\\n"',
+        '             << "}\\n";',
+        "    }",
+        '    std::cout << "[verminator] " << _run_id << " done\\n";',
+        "}",
         "",
     ]
+    return lines
 
-    # ── Golden Run (no DPIHOOK_PATH set → hooks inactive) ──────────────
-    golden_trace = str(
-        (layout.golden_waves / wf.output_file.name).resolve()
-    ) if wf.enabled else ""
-    lines += _render_run_block(
-        run=None,
-        top=top,
-        cfg=cfg,
-        trace_path=golden_trace,
-        is_golden=True,
-    )
 
-    # ── FI Runs (multimap: case_id → path) ──────────────────────────────
-    lines += _render_fi_campaign(campaign, top, cfg, layout, fmt if wf.enabled else None)
- 
-    lines += [
-        "    std::cout << \"[verminator] Campaign complete.\\n\";",
+# ---------------------------------------------------------------------------
+# main()
+# ---------------------------------------------------------------------------
+def _render_main(campaign: Campaign) -> list[str]:
+    n = campaign.total_runs
+    return [
+        "int main(int argc, char** argv) {",
+        "    bool golden_only = false;",
+        "    int  run_n = -1;",
+        "    for (int i = 1; i < argc; i++) {",
+        "        std::string a = argv[i];",
+        '        if (a == "--golden-only") golden_only = true;',
+        '        else if (a == "--run" && i + 1 < argc) run_n = std::atoi(argv[++i]);',
+        "    }",
+        "",
+        "    if (golden_only) {",
+        "        run_golden(argc, argv);",
+        "        return 0;",
+        "    }",
+        "",
+        "    if (run_n >= 0) {",
+        f"        if (run_n >= {n}) {{",
+        f'            std::cerr << "[verminator] run index " << run_n << " out of range (0..{n - 1})\\n";',
+        "            return 1;",
+        "        }",
+        "        run_one(argc, argv, run_n);",
+        "        return 0;",
+        "    }",
+        "",
+        "    // No specific run requested: golden + every run sequentially.",
+        "    run_golden(argc, argv);",
+        f"    for (int i = 0; i < {n}; i++) run_one(argc, argv, i);",
+        '    std::cout << "[verminator] Campaign complete.\\n";',
         "    return 0;",
         "}",
         "",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Full sim_main.cpp renderer
+# ---------------------------------------------------------------------------
+def _render_sim_main(cfg: VerminatorConfig, campaign: Campaign, layout: RunLayout) -> str:
+    top = cfg.input.hw.top_module
+    wf = cfg.simulation.waveform
+    mode = cfg.simulation.tb_mode
+
+    lines: list[str] = [
+        "// sim_main.cpp",
+        "// Generated by Verminator - do not edit manually.",
+        f"// tb_mode : {mode.value}",
+        f"// top      : {top}",
+        f"// runs     : 1 golden + {campaign.total_runs} run(s)",
+        "",
+        "#include <iostream>",
+        "#include <fstream>",
+        "#include <memory>",
+        "#include <string>",
+        "#include <vector>",
+        "#include <chrono>",
+        "#include <cstdint>",
+        "#include <cstdio>",
+        "#include <cstdlib>",
+        "#include <verilated.h>",
+        f'#include "V{top}.h"',
+        "",
+    ]
+
+    if wf.enabled:
+        lines += ["#if VM_TRACE", _trace_include(wf.format), "#endif", ""]
+
+    if mode in (TbMode.CPP_DRIVEN, TbMode.AUTO):
+        if wf.enabled:
+            tc = _trace_cls(wf.format)
+            lines += [
+                "// Implemented by the user in driver.cpp",
+                f"void drive_simulation(V{top}* dut, VerilatedContext* ctx,"
+                f" {tc}* tracep, uint64_t max_time);",
+                "",
+            ]
+        else:
+            lines += [
+                "// Implemented by the user in driver.cpp",
+                f"void drive_simulation(V{top}* dut, VerilatedContext* ctx,"
+                f" uint64_t max_time);",
+                "",
+            ]
+
+    lines += _render_runs_table(campaign)
+    lines += _render_run_golden(top, cfg, layout)
+    lines += _render_run_one(top, cfg, layout)
+    lines += _render_main(campaign)
+
     return "\n".join(lines)
+
 
 # ---------------------------------------------------------------------------
 # driver.cpp template (auto mode)
@@ -356,35 +335,30 @@ def _render_sim_main(
 def _render_driver_template(cfg: VerminatorConfig) -> str:
     top = cfg.input.hw.top_module
     wf = cfg.simulation.waveform
-    fmt = wf.format
 
     if wf.enabled:
-        include_line = _trace_include(fmt)
-        func_line = (
-            f"void drive_simulation(V{top}* dut, "
-            f"VerilatedContext* ctx, {_trace_cls(fmt)}* tracep, "
-            f"uint64_t max_time) {{"
-        )
-        trace_dump = "        tracep->dump(sim_time);"
+        tc = _trace_cls(wf.format)
+        inc = _trace_include(wf.format)
+        func_sig = (f"void drive_simulation(V{top}* dut, VerilatedContext* ctx,"
+                    f" {tc}* tracep, uint64_t max_time)")
+        dump = "        tracep->dump(sim_time);"
     else:
-        include_line = "// no waveform tracing"
-        func_line = (
-            f"void drive_simulation(V{top}* dut, "
-            f"VerilatedContext* ctx, uint64_t max_time) {{"
-        )
-        trace_dump = "        // no waveform dump"
+        inc = "// no waveform tracing"
+        func_sig = (f"void drive_simulation(V{top}* dut, VerilatedContext* ctx,"
+                    f" uint64_t max_time)")
+        dump = "        // no waveform dump"
 
     return "\n".join([
         "// driver.cpp",
-        "// Generated by Verminator (auto mode) – fill in your signal stimulus.",
-        f"// Called once per simulation run (golden + all FI runs).",
+        "// Generated by Verminator (auto mode) - fill in your signal stimulus.",
+        "// Called once per simulation run (golden + all FI runs).",
         "",
         f'#include "V{top}.h"',
         "#include <verilated.h>",
-        include_line,
+        inc,
         "#include <cstdint>",
         "",
-        func_line,
+        f"{func_sig} {{",
         "    uint64_t sim_time = 0;",
         "    // TODO: initialise your signals here",
         "    // dut->clk   = 0;",
@@ -394,7 +368,7 @@ def _render_driver_template(cfg: VerminatorConfig) -> str:
         "        // TODO: drive clk and other signals",
         "        // dut->clk = !dut->clk;",
         "        dut->eval();",
-        trace_dump,
+        dump,
         "        if (!dut->eventsPending()) break;",
         "        ctx->time(dut->nextTimeSlot());",
         "        sim_time++;",
@@ -403,44 +377,32 @@ def _render_driver_template(cfg: VerminatorConfig) -> str:
         "",
     ])
 
+
 # ---------------------------------------------------------------------------
 # Result + entry point
 # ---------------------------------------------------------------------------
 @dataclass
 class SimWrapperResult:
-    """Result of the sim_main.cpp (and optional driver.cpp) generation step."""
     success: bool
-    cpp_file: Path | None = None          # sim_main.cpp
-    driver_file: Path | None = None       # driver.cpp (auto mode only)
+    cpp_file: Path | None = None
+    driver_file: Path | None = None
     errors: list[str] = field(default_factory=list)
 
+
 def generate_sim_wrapper(
-        cfg: VerminatorConfig,
-        layout: RunLayout,
-        campaign: Campaign,
-        *,
-        mock: bool = False,
+    cfg: VerminatorConfig,
+    layout: RunLayout,
+    campaign: Campaign,
+    *,
+    mock: bool = False,
 ) -> SimWrapperResult:
-    """
-    Generate sim_main.cpp and (for auto mode) driver.cpp.
- 
-    Parameters
-    ----------
-    cfg:
-        Fully validated Verminator configuration.
-    layout:
-        RunLayout – output goes to ``layout.generate_cpp``.
-    campaign:
-        The fully built fault campaign.
-    mock:
-        Skip file I/O, print generated content to stdout.
-    """
+    """Generate sim_main.cpp and (for auto mode) driver.cpp."""
     if campaign.total_runs == 0:
         return SimWrapperResult(
             success=False,
-            errors=["Campaign is empty – no runs to generate sim_main.cpp for."],
+            errors=["Campaign is empty - no runs to generate sim_main.cpp for."],
         )
-    
+
     try:
         sim_main_content = _render_sim_main(cfg, campaign, layout)
         driver_content = (
@@ -450,15 +412,15 @@ def generate_sim_wrapper(
         )
     except Exception as exc:
         return SimWrapperResult(success=False, errors=[str(exc)])
-    
+
     if mock:
-        print("[verminator] Mock mode – sim_main.cpp:")
+        print("[verminator] Mock mode - sim_main.cpp:")
         print(sim_main_content)
         if driver_content:
-            print("[verminator] Mock mode – driver.cpp:")
+            print("[verminator] Mock mode - driver.cpp:")
             print(driver_content)
         return SimWrapperResult(success=True)
-    
+
     layout.create_phase("generate")
 
     cpp_file = layout.generate_cpp / "sim_main.cpp"

@@ -1,33 +1,46 @@
 """
-verminator.runner.campaign
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+verminator.runners.campaign
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Builds the fault injection matrix from the config and plans all runs.
- 
-A single ``FaultRun`` represents one unique combination of:
-    - FaultTarget  (signal path, sv_type, width, ...)
-    - FaultType    (bit_flip, stuck_at_0, ...)
-    - TimeWindow   (begin/end cycle range, or None = entire simulation)
-    - run_idx    (for multiple runs per combination, e.g. different seeds)
- 
+
+Two core concepts
+-----------------
+FaultEffect
+    A unique (signal path, fault_type, time_windows) combination.
+    Each effect becomes exactly ONE switch-case in faultModel.cpp and is
+    assigned a globally unique ``case_id``.
+
+FaultRun
+    One simulation run. Contains one or more Hooks. A single-signal run has
+    exactly one hook; a combination run has several. Each Hook points to an
+    effect's ``case_id`` at a given signal path.
+
+So:
+    - Single-signal targets → each (target x fault_type x time_window) becomes
+                              its own run with exactly ONE hook.
+    - Combinations          → each combination becomes ONE run containing
+                              SEVERAL hooks. All signals of the combination are
+                              injected SIMULTANEOUSLY in that single run, each
+                              with its own fault_type (via its own case_id).
+
 Directory layout (inside 04_simulation/)
 -----------------------------------------
     04_simulation/
-        run_0000/   ← created by the C++ binary at runtime
+        golden/         ← golden run (waveform + perf.json)
+        run_0000/       ← created by the C++ binary at runtime
         run_0001/
         ...
-        campaign.json   ← full fault matrix metadata (written by Verminator)
- 
+        campaign.json   ← full fault matrix metadata
+
 Notes
 -----
 - depth = 'custom' is the only supported mode right now.
-  Preset modes (minimal / medium / extensive) are not yet implemented
-  and will raise NotImplementedError.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
@@ -35,207 +48,291 @@ from verminator.config.models import (
     FaultDepth,
     FaultTarget,
     FaultType,
+    SVType,
+    TimeWindow,
     VerminatorConfig,
 )
 from verminator.setup.output_layout import RunLayout
 
+
 # ---------------------------------------------------------------------------
-# FaultRun - one entry in the fault matrix
+# FaultEffect – one unique switch-case in faultModel.cpp
+# ---------------------------------------------------------------------------
+@dataclass
+class FaultEffect:
+    """
+    A unique (path, fault_type, time_windows) effect.
+
+    Each effect is one switch-case in faultModel.cpp, addressed by case_id.
+    """
+    case_id: int
+    path: str
+    fault_type: FaultType
+    width: int
+    sv_type: SVType
+    time_windows: list[TimeWindow] = field(default_factory=list)
+    label: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "case_id": self.case_id,
+            "path": self.path,
+            "fault_type": self.fault_type.value,
+            "width": self.width,
+            "sv_type": self.sv_type.value,
+            "time_windows": [
+                {"begin": w.begin, "end": w.end} for w in self.time_windows
+            ],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Hook – one (path, case_id) pair inside a run
+# ---------------------------------------------------------------------------
+@dataclass
+class Hook:
+    """One DPI hook: a signal path bound to an effect's case_id."""
+    path: str
+    case_id: int
+
+    @property
+    def path_parts(self) -> list[str]:
+        """Hierarchy parts without the top module (e.g. ['uut','cut','count_reg'])."""
+        return self.path.split(".")[1:]
+
+    def to_dict(self) -> dict:
+        return {"path": self.path, "case_id": self.case_id}
+
+
+# ---------------------------------------------------------------------------
+# FaultRun – one simulation run, one or more hooks
 # ---------------------------------------------------------------------------
 @dataclass
 class FaultRun:
-    """
-    Represents a single, fully-specified fault injection run.
- 
-    Attributes
-    ----------
-    run_idx:
-        Zero-based global index across the entire campaign.
-    target:
-        The FaultTarget this run injects into.
-    fault_type:
-        The specific fault type for this run.
-    time_window_begin:
-        Start cycle for injection. None means the entire simulation.
-    time_window_end:
-        End cycle for injection. None means the entire simulation.
-    seed:
-        RNG seed for this specific run (base seed + run_idx).
-    """
-
+    """A single simulation run with one or more simultaneous hooks."""
     run_idx: int
-    target: FaultTarget
-    fault_type: FaultType
-    time_window_begin: int | None
-    time_window_end: int | None
+    hooks: list[Hook]
+    label: str
     seed: int
+    is_combination: bool = False
 
     @property
     def run_id(self) -> str:
-        """
-        Short directory-safe identifier, e.g. ``run_0042``.
-        The full metadata is in ``campaign.json``.
-        """
+        """Directory-safe identifier, e.g. ``run_0042``."""
         return f"run_{self.run_idx:04d}"
 
-    @property
-    def has_time_window(self) -> bool:
-        return self.time_window_begin is not None
-    
     def to_dict(self) -> dict:
-        """Serialise to a JSON-safe dictionary for campaign.json"""
         return {
             "run_id": self.run_id,
             "run_idx": self.run_idx,
             "seed": self.seed,
-            "target": {
-                "name": self.target.label,
-                "path": self.target.path,
-                "sv_type": self.target.sv_type.value,
-                "width": self.target.width,
-                "specific_signal": self.target.specific_signal,
-            },
-            "fault_type": self.fault_type.value,
-            "time_window": (
-                {"begin": self.time_window_begin, "end": self.time_window_end}
-                if self.has_time_window
-                else None
-            ),
+            "label": self.label,
+            "is_combination": self.is_combination,
+            "hooks": [h.to_dict() for h in self.hooks],
         }
-    
+
+
 # ---------------------------------------------------------------------------
-# Campaign - the full matrix
+# Campaign – the full matrix
 # ---------------------------------------------------------------------------
 @dataclass
 class Campaign:
-    """
-    The complete fault injection campaign derived from the config.
- 
-    Attributes
-    ----------
-    runs:
-        Ordered list of all FaultRuns – one per unique combination.
-    base_seed:
-        The seed from the config, used as the base for per-run seeds.
-    """
-
+    """The complete fault injection campaign derived from the config."""
     runs: list[FaultRun] = field(default_factory=list)
+    effects: list[FaultEffect] = field(default_factory=list)
     base_seed: int = 42
 
     @property
     def total_runs(self) -> int:
         return len(self.runs)
-    
+
+    @property
+    def total_effects(self) -> int:
+        return len(self.effects)
+
     def __iter__(self) -> Iterator[FaultRun]:
         return iter(self.runs)
-    
+
     def __len__(self) -> int:
         return self.total_runs
-    
+
+    def unique_paths(self) -> list[str]:
+        """All distinct signal paths that need a DPI hook line in the .vlt."""
+        seen: dict[str, None] = {}
+        for e in self.effects:
+            seen.setdefault(e.path, None)
+        return list(seen.keys())
+
+    def width_for_path(self, path: str) -> int:
+        """Return the bit width for a given signal path (from its effects)."""
+        for e in self.effects:
+            if e.path == path:
+                return e.width
+        return 1
+
     def summary(self) -> str:
-        """One-line human readable summary."""
         if not self.runs:
             return "Campaign (0 runs)"
-        
-        targets = {r.target.label for r in self.runs}
-        fault_types = {r.fault_type.value for r in self.runs}
-
-        return(
+        paths = {e.path for e in self.effects}
+        fault_types = {e.fault_type.value for e in self.effects}
+        n_combo = sum(1 for r in self.runs if r.is_combination)
+        return (
             f"Campaign("
             f"{self.total_runs} runs, "
-            f"{len(targets)} target(s), "
-            f"fault_types={sorted(fault_types)}"
+            f"{n_combo} combination(s), "
+            f"{len(paths)} signal(s), "
+            f"{self.total_effects} effect(s), "
+            f"fault_types={sorted(fault_types)})"
         )
-    
+
     def to_dict(self) -> dict:
-        """Serialise the full campaign for campaign.json"""
         return {
             "total_runs": self.total_runs,
+            "total_effects": self.total_effects,
             "base_seed": self.base_seed,
+            "effects": [e.to_dict() for e in self.effects],
             "runs": [r.to_dict() for r in self.runs],
         }
-    
+
     def save(self, layout: RunLayout) -> Path:
-        """
-        Write ``campaign.json`` ``into 04_simulation/``.
-        
-        Returns the path to the written file.
-        """
         layout.create_phase("simulation")
         out = layout.simulation / "campaign.json"
         out.write_text(json.dumps(self.to_dict(), indent=2))
         return out
-    
+
+
 # ---------------------------------------------------------------------------
-# Campaign - builder
+# Campaign builder
 # ---------------------------------------------------------------------------
+def _window_key(windows: list[TimeWindow]) -> tuple:
+    return tuple((w.begin, w.end) for w in windows)
+
+
 def build_campaign(cfg: VerminatorConfig) -> Campaign:
     """
     Derive the full fault matrix from the validated config.
- 
-    Parameters
-    ----------
-    cfg:
-        Fully validated Verminator configuration.
- 
-    Returns
-    -------
-    Campaign
-        All planned FaultRuns in deterministic order:
-        target → fault_type → time_window → (single run per combination).
- 
+
+    Order:
+        1. Single-signal targets → one run per (fault_type x time_window),
+           each with a single hook.
+        2. Combinations → one run each, with one hook per signal.
+
+    Effects are deduplicated: the same (path, fault_type, time_windows)
+    always maps to the same case_id, whether it comes from a target or a
+    combination signal.
+
     Raises
     ------
     NotImplementedError
         If ``depth`` is not ``'custom'``.
     ValueError
-        If ``depth='custom'`` but no targets are defined.
+        If no targets/combinations are defined, or a combination signal
+        cannot resolve its width/sv_type.
     """
-
     fi = cfg.simulation.fault_injection
 
     if fi.depth != FaultDepth.CUSTOM:
         raise NotImplementedError(
-            f"depth='{fi.depth.value}' is not yet implemented."
-            "Only depth='custom' is supportet in this version."
+            f"depth='{fi.depth.value}' is not yet implemented. "
+            "Only depth='custom' is supported in this version."
         )
-    
-    if not fi.targets:
-        raise ValueError(
-            "depth='custom' requires at least one target -"
-            "add [[simulation.fault_injection.targets]] to your config."
-        )
-    
-    base_seed = cfg.simulation.seed
-    runs: list[FaultRun] = []
 
+    if not fi.targets and not fi.combinations:
+        raise ValueError(
+            "depth='custom' requires at least one target or combination."
+        )
+
+    base_seed = cfg.simulation.seed
+
+    effects: list[FaultEffect] = []
+    effect_index: dict[tuple, FaultEffect] = {}
+
+    def get_or_create_effect(
+        path: str,
+        fault_type: FaultType,
+        width: int,
+        sv_type: SVType,
+        windows: list[TimeWindow],
+        label: str,
+    ) -> FaultEffect:
+        key = (path, fault_type, _window_key(windows))
+        if key in effect_index:
+            return effect_index[key]
+        eff = FaultEffect(
+            case_id=len(effects),
+            path=path,
+            fault_type=fault_type,
+            width=width,
+            sv_type=sv_type,
+            time_windows=list(windows),
+            label=label,
+        )
+        effects.append(eff)
+        effect_index[key] = eff
+        return eff
+
+    runs: list[FaultRun] = []
+    target_by_path: dict[str, FaultTarget] = {t.path: t for t in fi.targets}
+
+    # --- Single-signal targets ---
     for target in fi.targets:
         for fault_type in target.fault_types:
-            if target.time_windows:
-                # One run per time window
-                for window in target.time_windows:
-                    idx = len(runs)
-                    runs.append(FaultRun(
-                        run_idx=idx,
-                        target=target,
-                        fault_type=fault_type,
-                        time_window_begin=window.begin,
-                        time_window_end=window.end,
-                        seed=base_seed + idx,
-                    ))
-            else:
-                # No time windows -> one run covering the entire simulation
+            windows_list = target.time_windows if target.time_windows else [None]
+            for window in windows_list:
+                wlist = [window] if window is not None else []
+                eff = get_or_create_effect(
+                    target.path, fault_type, target.width,
+                    target.sv_type, wlist, target.label,
+                )
                 idx = len(runs)
                 runs.append(FaultRun(
                     run_idx=idx,
-                    target=target,
-                    fault_type=fault_type,
-                    time_window_begin=None,
-                    time_window_end=None,
+                    hooks=[Hook(path=target.path, case_id=eff.case_id)],
+                    label=f"{target.label} - {fault_type.value}",
                     seed=base_seed + idx,
+                    is_combination=False,
                 ))
 
-    return Campaign(runs=runs, base_seed=base_seed)
+    # --- Combinations ---
+    for combo in fi.combinations:
+        hooks: list[Hook] = []
+        sig_labels: list[str] = []
+        for sig in combo.signals:
+            width = sig.width
+            sv_type = sig.sv_type
+            if width is None or sv_type is None:
+                t = target_by_path.get(sig.path)
+                if t is None:
+                    raise ValueError(
+                        f"Combination signal '{sig.path}' has no width/sv_type "
+                        f"and no matching target to inherit from. "
+                        f"Add width+sv_type to the combination signal, or "
+                        f"define a matching [[targets]] entry."
+                    )
+                if width is None:
+                    width = t.width
+                if sv_type is None:
+                    sv_type = t.sv_type
+
+            eff = get_or_create_effect(
+                sig.path, sig.fault_type, width, sv_type,
+                sig.time_windows,
+                f"{sig.path.split('.')[-1]} - {sig.fault_type.value}",
+            )
+            hooks.append(Hook(path=sig.path, case_id=eff.case_id))
+            sig_labels.append(f"{sig.path.split('.')[-1]}={sig.fault_type.value}")
+
+        idx = len(runs)
+        runs.append(FaultRun(
+            run_idx=idx,
+            hooks=hooks,
+            label=f"{combo.label} [{', '.join(sig_labels)}]",
+            seed=base_seed + idx,
+            is_combination=True,
+        ))
+
+    return Campaign(runs=runs, effects=effects, base_seed=base_seed)
+
 
 # ---------------------------------------------------------------------------
 # Pretty printer
@@ -243,25 +340,25 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
 def print_campaign(campaign: Campaign) -> None:
     """Print a human-readable overview of all planned runs."""
     print(f"\n  {campaign.summary()}")
-    print("  " + "─" * 50)
+    print("  " + "-" * 50)
 
-    current_target = None
+    if campaign.effects:
+        print("\n  Effects (faultModel.cpp cases):")
+        for e in campaign.effects:
+            windows = (
+                ", ".join(f"[{w.begin}-{w.end}]" for w in e.time_windows)
+                if e.time_windows else "[entire simulation]"
+            )
+            print(
+                f"    case {e.case_id:<3} "
+                f"{e.path}  [{e.sv_type.value}{e.width}]  "
+                f"{e.fault_type.value:<12}  {windows}"
+            )
+
+    print("\n  Runs:")
     for run in campaign:
-        # Print target header when it changes
-        if run.target.label != current_target:
-            current_target = run.target.label
-            print(f"\n  Target : {run.target.label}")
-            print(f"           {run.target.path}  [{run.target.sv_type.value}{run.target.width}]")
-
-        window = (
-            f"[{run.time_window_begin}-{run.time_window_end}]"
-            if run.has_time_window
-            else "[entire simulation]"
-        )
-        print(
-            f"    {run.run_id}  "
-            f"fault={run.fault_type.value:<12}  "
-            f"window={window:<28}  "
-            f"seed={run.seed}"
-        )
+        kind = "combo " if run.is_combination else "single"
+        print(f"    {run.run_id}  ({kind})  {run.label}")
+        for h in run.hooks:
+            print(f"        hook -> case {h.case_id:<3} {h.path}")
     print()
