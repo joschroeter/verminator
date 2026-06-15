@@ -280,8 +280,12 @@ def run_campaign(
                 flush=True,
             )
 
-    # Sort FI results for deterministic output, keep golden first.
-    results.sort(key=lambda r: r.run_id)
+    # Sort FI results numerically (run_id is "run_NNNN"; plain string sort
+    # would misorder once indices exceed the zero-padding width).
+    def _run_sort_key(r: RunResult) -> tuple:
+        tail = r.run_id.split("_")[-1]
+        return (0, int(tail)) if tail.isdigit() else (1, r.run_id)
+    results.sort(key=_run_sort_key)
     all_results = [golden_res] + results
 
     campaign_result = CampaignResult(run_results=all_results)
