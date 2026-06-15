@@ -146,7 +146,7 @@ def _generate_function(width: int, effects: list[FaultEffect]) -> list[str]:
 
     signature = (
         f'extern "C" {c_type.return_type} {callback}'
-        f"(uint8_t id, svBit trigger, {c_type.input_type})"
+        f"(int id, svBit trigger, {c_type.input_type})"
     )
 
     lines = [signature + " {"]

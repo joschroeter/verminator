@@ -132,14 +132,15 @@ class RunLayout:
     
     def waveform_file(self, filename: str) -> Path:
         """
-        Return the full path for a waveform file inside ``01_golden/waves/``.
- 
+        Return the full path for a golden waveform file inside
+        ``04_simulation/golden/``.
+
         Example
         -------
             layout.waveform_file("golden.fst")
-            # → <base_dir>/01_golden/waves/golden.fst
+            # -> <base_dir>/04_simulation/golden/golden.fst
         """
-        return self.golden_waves / filename
+        return self.simulation_golden / filename
  
     def simulation_run_dir(self, run_id: str | int) -> Path:
         """
@@ -165,14 +166,13 @@ class RunLayout:
         return [
             self.golden,
             self.golden_build,
-            self.golden_waves,
-            self.golden_netlist,
             self.generate,
             self.generate_vlt,
             self.generate_cpp,
             self.hooked,
             self.hooked_build,
             self.simulation,
+            self.simulation_golden,
         ]
  
     def __str__(self) -> str:

@@ -112,7 +112,7 @@ def run(
     # --- Build fault campaign ---
     try:
         campaign = build_campaign(cfg)
-    except NotImplementedError as exc:
+    except (NotImplementedError, ValueError) as exc:
         typer.echo(f"[verminator] ERROR: {exc}", err=True)
         raise typer.Exit(1)
 
@@ -290,6 +290,21 @@ def _print_run_plan(cfg) -> None:
         else:
             typer.echo(f"      Time windows  : (entire simulation)")
  
+    if fi.combinations:
+        typer.echo(f"\n    Combinations    : {len(fi.combinations)}")
+        for i, c in enumerate(fi.combinations, 1):
+            typer.echo(f"\n    Combination {i}: {c.label}")
+            for sig in c.signals:
+                wd = f"[{sig.sv_type.value}{sig.width}]" if sig.width else "(inherited)"
+                windows = (
+                    ", ".join(f"[{w.begin}-{w.end}]" for w in sig.time_windows)
+                    if sig.time_windows else "(entire simulation)"
+                )
+                typer.echo(
+                    f"      - {sig.path}  {wd}  "
+                    f"{sig.fault_type.value}  windows={windows}"
+                )
+
     typer.secho("\n  Output", bold=True)
     typer.echo(f"    Results dir     : {cfg.output.results_dir}")
     typer.echo(f"    Report format   : {cfg.output.report_format.value}")
@@ -297,7 +312,7 @@ def _print_run_plan(cfg) -> None:
     typer.echo()
 
     # Show campaign matrix if depth=custom
-    if fi.depth.value == "custom" and fi.targets:
+    if fi.depth.value == "custom" and (fi.targets or fi.combinations):
         try:
             from verminator.runners.campaign import build_campaign, print_campaign
             campaign = build_campaign(cfg)
