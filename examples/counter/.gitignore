@@ -1,0 +1,12 @@
+# Verminator results (regenerated on every run)
+fi_results/
+
+# Verilator build artefacts
+obj_dir/
+*.fst
+*.vcd
+
+# Generated instrumentation (produced under fi_results/, but ignore strays too)
+fault_config.vlt
+sim_main.cpp
+faultModel.cpp

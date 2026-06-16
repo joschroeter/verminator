@@ -1,0 +1,105 @@
+# =============================================================================
+# Verminator example: 5x 64-bit counter
+# =============================================================================
+# Design under test (tb_counter.sv):
+#
+#   tb_counter                      (top)
+#   ├── uut   : controller ── cut : counter ── count_reg [63:0], count [63:0]
+#   ├── uut1  : controller ── cut : counter ── count_reg [63:0], count [63:0]
+#   ├── uut2  : controller ── cut : counter ── count_reg [63:0], count [63:0]
+#   ├── uut3  : controller ── cut : counter ── count_reg [63:0], count [63:0]
+#   └── uut4  : controller ── cut : counter ── count_reg [63:0], count [63:0]
+#
+# Run `verminator run counter.toml --list-signals` to see every injectable
+# signal with its full hierarchical path.
+# =============================================================================
+
+[input.hw]
+design_files    = ["tb_counter.sv", "counter.sv"]
+top_module      = "tb_counter"
+vlt_files       = []
+verilator_flags = []
+
+[input.sw]
+build_firmware = false
+
+[simulation]
+# cpp_driven: we supply driver.cpp with drive_simulation(). The clock,
+# reset and enable stimulus lives there.
+tb_mode        = "cpp_driven"
+driver_file    = "driver.cpp"
+timeout_cycles = 2500
+seed           = 42
+
+[simulation.waveform]
+enabled     = true
+format      = "fst"
+output_file = "waves/golden.fst"
+
+[simulation.fault_injection]
+# Only "custom" is supported today: you list targets/combinations explicitly.
+depth = "custom"
+
+# -----------------------------------------------------------------------------
+# Single-signal targets
+# -----------------------------------------------------------------------------
+# Each target produces one run per (fault_type x time_window). The first target
+# below therefore produces THREE runs (one per fault type), all restricted to
+# cycles 100-250.
+
+[[simulation.fault_injection.targets]]
+name        = "count_reg_uut"
+path        = "tb_counter.uut.cut.count_reg"
+sv_type     = "logic"
+width       = 64
+fault_types = ["stuck_at_0", "stuck_at_1", "bit_flip"]
+
+[[simulation.fault_injection.targets.time_windows]]
+begin = 100
+end   = 250
+
+# A second target on a different instance's output wire. One fault type → one run.
+[[simulation.fault_injection.targets]]
+name        = "count_out_uut1"
+path        = "tb_counter.uut1.cut.count"
+sv_type     = "logic"
+width       = 64
+fault_types = ["bit_flip"]
+
+[[simulation.fault_injection.targets.time_windows]]
+begin = 100
+end   = 250
+
+# -----------------------------------------------------------------------------
+# Multi-signal combinations
+# -----------------------------------------------------------------------------
+# A combination faults SEVERAL signals in ONE run, each with its own fault type.
+# This first combination demonstrates:
+#   * a combination-level time window (applies to all signals without their own)
+#   * width/sv_type INHERITANCE (count_reg of uut is a target above, so we may
+#     omit width/sv_type and let Verminator inherit them)
+#   * explicit width/sv_type (count_reg of uut1 is NOT a target, so it must
+#     declare them)
+
+[[simulation.fault_injection.combinations]]
+name = "dual_counter_corruption"
+# Combination-level window: every signal that doesn't set its own uses this one.
+time_windows = [{ begin = 150, end = 300 }]
+signals = [
+    { path = "tb_counter.uut.cut.count_reg",  fault_type = "bit_flip" },
+    { path = "tb_counter.uut1.cut.count_reg", fault_type = "stuck_at_1", width = 64, sv_type = "logic" },
+]
+
+# A second combination demonstrating STAGGERED timing: each signal faults in its
+# own, different window, so the two faults are active at different times.
+[[simulation.fault_injection.combinations]]
+name = "staggered_counters"
+signals = [
+    { path = "tb_counter.uut2.cut.count_reg", fault_type = "bit_flip",   width = 64, sv_type = "logic", time_windows = [{ begin = 100, end = 200 }] },
+    { path = "tb_counter.uut3.cut.count_reg", fault_type = "stuck_at_0", width = 64, sv_type = "logic", time_windows = [{ begin = 400, end = 600 }] },
+]
+
+[output]
+results_dir   = "fi_results"
+log_level     = "info"
+report_format = "json"
