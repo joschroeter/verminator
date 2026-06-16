@@ -232,6 +232,15 @@ class FaultCombination(BaseModel):
         min_length=2,
         description="Two or more signals injected simultaneously in one run.",
     )
+    time_windows: list[TimeWindow] = Field(
+        default_factory=list,
+        description=(
+            "Default time windows for the whole combination. Applied to every "
+            "signal that does not define its own time_windows. A signal's own "
+            "time_windows always take precedence. Empty here = whole sim "
+            "(unless a signal overrides it)."
+        ),
+    )
 
     @property
     def label(self) -> str:

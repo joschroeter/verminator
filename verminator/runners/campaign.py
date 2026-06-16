@@ -314,9 +314,13 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
                 if sv_type is None:
                     sv_type = t.sv_type
 
+            # Time windows: a signal's own windows win; otherwise fall back
+            # to the combination-level windows; otherwise whole simulation.
+            windows = sig.time_windows or combo.time_windows
+
             eff = get_or_create_effect(
                 sig.path, sig.fault_type, width, sv_type,
-                sig.time_windows,
+                windows,
                 f"{sig.path.split('.')[-1]} - {sig.fault_type.value}",
             )
             hooks.append(Hook(path=sig.path, case_id=eff.case_id))
