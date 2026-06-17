@@ -19,8 +19,8 @@ and performance data for each.
 - **Single-file config** — one `verminator.toml` describes the whole campaign.
 - **Single-signal targets** — fault one signal at a time across fault types and
   time windows.
-- **Multi-signal combinations** — inject several signals *simultaneously* in one
-  run, each with its own fault type.
+- **Multi-signal combinations** — inject several signals together in one run,
+  each with its own fault type and (optionally) its own timing.
 - **Fault types** — bit-flip, stuck-at-0, stuck-at-1, with optional time windows.
 - **Parallel execution** — every fault run is a separate process; scales across
   all your cores.
@@ -59,7 +59,9 @@ Results land in a structured directory:
 ## Requirements
 
 - **Python 3.11+** (uses `tomllib`)
-- **Verilator** built with the Verminator DPI instrumentation extension
+- **Verilator** built with the Verminator DPI instrumentation extension —
+  get it here: **[Verminator Verilator fork](https://gitlab.lrz.de/aemy/fault-injection/verilator/-/tree/refactor-2pass-approach?ref_type=heads)**
+  (replace with the actual repository URL)
 - Python packages: `pydantic`, `typer`
 
 Verminator finds Verilator in this order:
@@ -137,9 +139,14 @@ time_windows = [{ begin = 100, end = 250 }]   # optional; omit = whole sim
 # --- Multi-signal combination ---
 [[simulation.fault_injection.combinations]]
 name = "reg_and_count"
+# Optional: one time window for the whole combination (applies to every signal
+# that does not define its own). Omit for whole-simulation injection.
+time_windows = [{ begin = 100, end = 250 }]
 signals = [
+    # count_reg is also a [[targets]] above, so width/sv_type are inherited.
     { path = "tb_counter.uut.cut.count_reg", fault_type = "bit_flip" },
-    { path = "tb_counter.uut1.cut.count",    fault_type = "stuck_at_0" },
+    # count is NOT a target, so it must declare width/sv_type itself.
+    { path = "tb_counter.uut1.cut.count",    fault_type = "stuck_at_0", width = 8, sv_type = "logic" },
 ]
 
 [output]
@@ -150,11 +157,42 @@ results_dir = "results/"
 
 - **Each target** produces one run per `(fault_type x time_window)`, each faulting
   that single signal.
-- **Each combination** produces **one** run that faults *all* its signals at the
-  same time, each with its own fault type.
+- **Each combination** produces **one** run that faults *all* its signals in the
+  same run, each with its own fault type.
 
-Combination signals inherit `width`/`sv_type` from a matching `[[targets]]` entry
-if you omit them; otherwise specify them inline.
+### Combination signal details
+
+**`width` / `sv_type` are required, but can be inherited.** Every combination
+signal needs a width and SV type. You can either:
+
+- declare them inline on the signal (always works), or
+- omit them — Verminator then inherits them from a `[[targets]]` entry with the
+  **same path**.
+
+If a signal is neither given inline values nor has a matching target, the build
+fails with a clear error. (In the example above, `count_reg` inherits from its
+target; `count` has no target, so it declares `width`/`sv_type` itself.)
+
+**Timing is flexible.** Faults in a combination do *not* have to happen at the
+same instant. The time window is resolved per signal:
+
+1. a signal's own `time_windows` wins, else
+2. the combination-level `time_windows` applies, else
+3. the fault runs for the whole simulation.
+
+So you can fault the whole combination within one shared window (set it once at
+the combination level), stagger each signal independently (give each its own
+window), or mix both (combination default + per-signal overrides):
+
+```toml
+# Staggered: each signal faults in its own window
+[[simulation.fault_injection.combinations]]
+name = "staggered"
+signals = [
+    { path = "...count_reg", fault_type = "bit_flip",   width = 64, sv_type = "logic", time_windows = [{ begin = 100, end = 250 }] },
+    { path = "...count",     fault_type = "stuck_at_0", width = 8,  sv_type = "logic", time_windows = [{ begin = 300, end = 500 }] },
+]
+```
 
 ### Testbench modes
 

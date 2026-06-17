@@ -43,7 +43,9 @@ So a fully-qualified path looks like `tb_counter.uut2.cut.count_reg`.
 
 - Verminator installed (`pip install -e .` from the repo root).
 - Verilator built with the Verminator DPI instrumentation extension, reachable via
-  `input.hw.verilator_path`, `$VERILATOR_ROOT`, or `$PATH`.
+  `input.hw.verilator_path`, `$VERILATOR_ROOT`, or `$PATH`. Get the fork here:
+  **[Verminator Verilator fork](https://gitlab.lrz.de/aemy/fault-injection/verilator/-/tree/refactor-2pass-approach?ref_type=heads)**
+  (replace with the actual repository URL).
 
 ---
 
