@@ -27,6 +27,12 @@ class FaultDepth(str, Enum):
     LONG      = "long"
     EXTENSIVE = "extensive"
     CUSTOM    = "custom"
+    RANDOM    = "random"
+
+class RandomKind(str, Enum):
+    SIGNALS = "signals"
+    COMBS   = "combs"
+    MIX     = "mix"
 
 class FaultType(str, Enum):
     BIT_FLIP   = "bit_flip"
@@ -161,6 +167,26 @@ class TimeWindow(BaseModel):
             )
         return self
 
+def _validate_injectable_path(path: str) -> str:
+    """
+    Reject top-level signals: only signals inside an instantiated submodule
+    are injectable. A top-level path has just two components
+    (``top_module.signal``); injectable paths are at least three deep
+    (``top_module.instance.[...].signal``).
+
+    The Verilator extension does not support injecting into top-module signals.
+    """
+    depth = len(path.split("."))
+    if depth < 3:
+        raise ValueError(
+            f"signal path '{path}' is a top-level signal (depth {depth}); only "
+            f"signals inside instantiated submodules are injectable "
+            f"(e.g. 'top.instance.signal'). The Verilator extension does not "
+            f"support injecting into top-module signals."
+        )
+    return path
+
+
 class FaultTarget(BaseModel):
     name: str | None = Field(
         default=None,
@@ -168,7 +194,11 @@ class FaultTarget(BaseModel):
     )
     specific_signal: bool = Field(
         default=True,
-        description="True → inject into exactly this signal. False → scan subtree.",
+        description=(
+            "RESERVED - not yet implemented. Intended: True -> inject into "
+            "exactly this signal; False -> scan subtree. Currently ignored; "
+            "injection always targets the exact path."
+        ),
     )
     path: str = Field(
         ...,
@@ -181,7 +211,11 @@ class FaultTarget(BaseModel):
     )
     injection_rate: Annotated[float, Field(ge=0.0, le=1.0)] = Field(
         default=0.1,
-        description="Probability of injecting a fault each cycle (0.0–1.0).",
+        description=(
+            "RESERVED - not yet implemented. Intended: probability of injecting "
+            "a fault each cycle (0.0-1.0). Currently ignored; injection is "
+            "deterministic within the configured time_windows."
+        ),
     )
     time_windows: list[TimeWindow] = Field(
         default_factory=list,
@@ -191,6 +225,11 @@ class FaultTarget(BaseModel):
     @property
     def label(self) -> str:
         return self.name or self.path
+
+    @field_validator("path")
+    @classmethod
+    def _check_injectable_path(cls, v: str) -> str:
+        return _validate_injectable_path(v)
 
 # ---------------------------------------------------------------------------
 # Simulation – Fault Injection – Combination (multi-signal)
@@ -217,6 +256,11 @@ class CombinationSignal(BaseModel):
         default_factory=list,
         description="Restrict injection to these cycle ranges. Empty = whole sim.",
     )
+
+    @field_validator("path")
+    @classmethod
+    def _check_injectable_path(cls, v: str) -> str:
+        return _validate_injectable_path(v)
 
 class FaultCombination(BaseModel):
     """
@@ -249,6 +293,72 @@ class FaultCombination(BaseModel):
         return "+".join(s.path.split(".")[-1] for s in self.signals)
 
 # ---------------------------------------------------------------------------
+# Simulation – Fault Injection – Random generation
+# ---------------------------------------------------------------------------
+class RandomConfig(BaseModel):
+    """
+    Tunables for the --random-* / --fill-* CLI flags.
+
+    Defaults are sensible for most designs; every value can be overridden in
+    [simulation.fault_injection.random].
+    """
+    internal_only: bool = Field(
+        default=True,
+        description="Only pick internal signals (direction NONE). False also allows ports.",
+    )
+    kind: RandomKind | None = Field(
+        default=None,
+        description=(
+            "What to generate when depth='random': signals | combs | mix. "
+            "Defaults to 'signals' if omitted. Overridden by --random-* flags."
+        ),
+    )
+    count: Annotated[int, Field(ge=1)] | None = Field(
+        default=None,
+        description=(
+            "How many items to generate when depth='random'. Required for "
+            "depth='random' unless a --random-* flag supplies it."
+        ),
+    )
+    fault_types: list[FaultType] = Field(
+        default_factory=lambda: [
+            FaultType.BIT_FLIP, FaultType.STUCK_AT_0, FaultType.STUCK_AT_1
+        ],
+        description="Pool of fault types a random signal is drawn from.",
+    )
+    min_window: Annotated[int, Field(ge=1)] = Field(
+        default=1,
+        description="Minimum random time-window length (cycles).",
+    )
+    max_window: Annotated[int, Field(ge=0)] = Field(
+        default=0,
+        description="Maximum random time-window length. 0 = whole simulation (timeout_cycles).",
+    )
+    min_combo_size: Annotated[int, Field(ge=2)] = Field(
+        default=2,
+        description="Minimum signals per random combination.",
+    )
+    max_combo_size: Annotated[int, Field(ge=2, le=4)] = Field(
+        default=4,
+        description="Maximum signals per random combination (capped at 4 for now).",
+    )
+
+    @model_validator(mode="after")
+    def _check_ranges(self) -> RandomConfig:
+        if self.max_window != 0 and self.max_window < self.min_window:
+            raise ValueError(
+                f"random.max_window ({self.max_window}) must be >= "
+                f"min_window ({self.min_window}), or 0 for whole simulation."
+            )
+        if self.max_combo_size < self.min_combo_size:
+            raise ValueError(
+                f"random.max_combo_size ({self.max_combo_size}) must be >= "
+                f"min_combo_size ({self.min_combo_size})."
+            )
+        return self
+
+
+# ---------------------------------------------------------------------------
 # Simulation – Fault Injection
 # ---------------------------------------------------------------------------
 class FaultInjectionConfig(BaseModel):
@@ -258,16 +368,16 @@ class FaultInjectionConfig(BaseModel):
         default_factory=list,
         description="Multi-signal fault combinations (custom depth only).",
     )
- 
-    @model_validator(mode="after")
-    def _targets_required_for_custom(self) -> FaultInjectionConfig:
-        if self.depth == FaultDepth.CUSTOM and not self.targets and not self.combinations:
-            raise ValueError(
-                "depth='custom' requires at least one "
-                "[[simulation.fault_injection.targets]] or "
-                "[[simulation.fault_injection.combinations]] entry."
-            )
-        return self
+    random: RandomConfig = Field(
+        default_factory=RandomConfig,
+        description="Tunables for --random-* / --fill-* random generation.",
+    )
+
+    # NOTE: the "custom depth needs at least one target/combination" check is
+    # enforced in build_campaign(), not here, because --random-* flags (and
+    # depth='random') legitimately start from an empty targets list and inject
+    # generated targets before build_campaign runs. build_campaign still runs
+    # before the golden verilation in the manual path, so the error stays fast.
 
 # ---------------------------------------------------------------------------
 # Simulation

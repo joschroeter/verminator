@@ -33,6 +33,7 @@ from verminator.config.models import VerminatorConfig
 from verminator.setup.output_layout import RunLayout
 from verminator.runners.campaign import Campaign, FaultRun
 from verminator.runners.hooked import HookedResult
+from verminator.runners.golden import _estimate_timeout
 
 
 # ---------------------------------------------------------------------------
@@ -291,11 +292,3 @@ def run_campaign(
     campaign_result = CampaignResult(run_results=all_results)
     campaign_result.print_summary()
     return campaign_result
-
-
-# ---------------------------------------------------------------------------
-# Timeout helper
-# ---------------------------------------------------------------------------
-def _estimate_timeout(cfg: VerminatorConfig) -> int:
-    """Wall-clock timeout per run. Minimum 30s, assumes ~1M cycles/s."""
-    return max(cfg.simulation.timeout_cycles // 1_000_000, 30)

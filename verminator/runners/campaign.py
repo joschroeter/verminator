@@ -40,6 +40,7 @@ Notes
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
@@ -231,18 +232,29 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
     """
     fi = cfg.simulation.fault_injection
 
-    if fi.depth != FaultDepth.CUSTOM:
+    if fi.depth not in (FaultDepth.CUSTOM, FaultDepth.RANDOM):
         raise NotImplementedError(
             f"depth='{fi.depth.value}' is not yet implemented. "
-            "Only depth='custom' is supported in this version."
+            "Only depth='custom' and depth='random' are supported in this version."
         )
 
     if not fi.targets and not fi.combinations:
         raise ValueError(
-            "depth='custom' requires at least one target or combination."
+            f"depth='{fi.depth.value}' requires at least one target or "
+            "combination (random/fill generation must have produced none — "
+            "check your --random-*/--fill-* count and the available signals)."
         )
 
     base_seed = cfg.simulation.seed
+
+    # FaultType.RANDOM is resolved to a concrete type here so it never reaches
+    # code generation as a silent no-op. Resolution is seeded for
+    # reproducibility (independent of per-run seeds).
+    _CONCRETE_FAULTS = [FaultType.BIT_FLIP, FaultType.STUCK_AT_0, FaultType.STUCK_AT_1]
+    _ft_rng = random.Random(base_seed)
+
+    def resolve_fault_type(ft: FaultType) -> FaultType:
+        return _ft_rng.choice(_CONCRETE_FAULTS) if ft == FaultType.RANDOM else ft
 
     effects: list[FaultEffect] = []
     effect_index: dict[tuple, FaultEffect] = {}
@@ -277,6 +289,7 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
     # --- Single-signal targets ---
     for target in fi.targets:
         for fault_type in target.fault_types:
+            fault_type = resolve_fault_type(fault_type)
             windows_list = target.time_windows if target.time_windows else [None]
             for window in windows_list:
                 wlist = [window] if window is not None else []
@@ -318,13 +331,14 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
             # to the combination-level windows; otherwise whole simulation.
             windows = sig.time_windows or combo.time_windows
 
+            sig_fault_type = resolve_fault_type(sig.fault_type)
             eff = get_or_create_effect(
-                sig.path, sig.fault_type, width, sv_type,
+                sig.path, sig_fault_type, width, sv_type,
                 windows,
-                f"{sig.path.split('.')[-1]} - {sig.fault_type.value}",
+                f"{sig.path.split('.')[-1]} - {sig_fault_type.value}",
             )
             hooks.append(Hook(path=sig.path, case_id=eff.case_id))
-            sig_labels.append(f"{sig.path.split('.')[-1]}={sig.fault_type.value}")
+            sig_labels.append(f"{sig.path.split('.')[-1]}={sig_fault_type.value}")
 
         idx = len(runs)
         runs.append(FaultRun(

@@ -10,7 +10,10 @@ Usage
     verminator run verminator.toml --output-dir /tmp/my_run
     verminator run verminator.toml --list-signals
     verminator run verminator.toml --debug
+    verminator run verminator.toml --list-random-signals
     verminator run verminator.toml --random-signals 5
+    verminator run verminator.toml --random-mix 6 --all-signals
+    verminator run verminator.toml --fill-signals 50
     verminator run verminator.toml --jobs 4
     verminator validate verminator.toml
     verminator example <name>
@@ -34,6 +37,12 @@ from verminator.runners.campaign import build_campaign
 from verminator.runners.golden import verilate_golden, extract_injectable_signals, find_netlist_json
 from verminator.runners.hooked import build_hooked
 from verminator.runners.pool import run_campaign
+from verminator.runners.randomSelect import (
+    resolve_random_plan,
+    compute_counts,
+    generate_random,
+    build_signal_pool,
+)
 from verminator.setup.faultModel import generate_fault_model
 from verminator.setup.simWrapper import generate_sim_wrapper
 from verminator.setup.verilatorConfig import generate_vlt
@@ -71,10 +80,45 @@ def run(
         "--list-signals",
         help="Run golden simulation, print injectable signals and exit.",
     ),
+    list_random_signals: bool = typer.Option(
+        False,
+        "--list-random-signals",
+        help="Run golden simulation, print the signals available to --random-*/--fill-* and exit.",
+    ),
+    internal_only: Optional[bool] = typer.Option(
+        None,
+        "--internal-only/--all-signals",
+        help="Override random.internal_only: only internal (NONE-direction) signals, or all signals incl. ports.",
+    ),
     random_signals: Optional[int] = typer.Option(
         None,
         "--random-signals",
-        help="Randomly select N injectable signals from the golden netlist as injection targets.",
+        help="Replace config with N random single-signal targets (depth custom/random).",
+    ),
+    random_combs: Optional[int] = typer.Option(
+        None,
+        "--random-combs",
+        help="Replace config with N random combinations (depth custom/random).",
+    ),
+    random_mix: Optional[int] = typer.Option(
+        None,
+        "--random-mix",
+        help="Replace config with N random items, half signals half combinations.",
+    ),
+    fill_signals: Optional[int] = typer.Option(
+        None,
+        "--fill-signals",
+        help="Keep config targets and add random signals up to N total items (depth custom).",
+    ),
+    fill_combs: Optional[int] = typer.Option(
+        None,
+        "--fill-combs",
+        help="Keep config items and add random combinations up to N total items (depth custom).",
+    ),
+    fill_mix: Optional[int] = typer.Option(
+        None,
+        "--fill-mix",
+        help="Keep config items and add random signals+combinations up to N total (depth custom).",
     ),
     jobs: Optional[int] = typer.Option(
         None,
@@ -97,6 +141,10 @@ def run(
     if output_dir is not None:
         cfg.output.results_dir = output_dir
 
+    # --internal-only / --all-signals overrides random.internal_only
+    if internal_only is not None:
+        cfg.simulation.fault_injection.random.internal_only = internal_only
+
     layout = RunLayout(base_dir=Path(cfg.output.results_dir))
     
     if debug:
@@ -104,48 +152,105 @@ def run(
         typer.echo(f"[debug] Results dir    : {layout.base_dir}")
         typer.echo(f"[debug] Jobs           : {jobs or 'cpu_count()'}")
     
+    # --- Resolve random/fill plan from flags + config ---
+    fi = cfg.simulation.fault_injection
+    try:
+        plan = resolve_random_plan(
+            depth=fi.depth.value,
+            cfg_kind=fi.random.kind.value if fi.random.kind else None,
+            cfg_count=fi.random.count,
+            random_signals=random_signals,
+            random_combs=random_combs,
+            random_mix=random_mix,
+            fill_signals=fill_signals,
+            fill_combs=fill_combs,
+            fill_mix=fill_mix,
+        )
+    except ValueError as exc:
+        typer.echo(f"[verminator] ERROR: {exc}", err=True)
+        raise typer.Exit(1)
+
+    # --internal-only / --all-signals only affect random/fill generation or the
+    # --list-random-signals pool. Warn if set without any such context so the
+    # user isn't left wondering why the pool didn't change.
+    if internal_only is not None and plan is None and not list_random_signals:
+        flag = "--internal-only" if internal_only else "--all-signals"
+        typer.echo(
+            f"[verminator] WARNING: {flag} has no effect here - it only applies "
+            f"to --random-*/--fill-* generation, depth='random', or "
+            f"--list-random-signals.",
+            err=True,
+        )
+
+    # --dry-run / --list-signals / --list-random-signals are incompatible with
+    # random/fill generation: the concrete selection can't be known without
+    # first verilating, and these flags are "inspect and exit" operations.
+    is_list_op = list_signals or list_random_signals
+    if plan is not None and (dry_run or is_list_op):
+        which = (
+            "--dry-run" if dry_run
+            else "--list-signals" if list_signals
+            else "--list-random-signals"
+        )
+        typer.echo(
+            f"[verminator] ERROR: {which} cannot be combined with random/fill "
+            f"generation. Inspect signals first (e.g. --list-random-signals), "
+            f"then launch the random campaign separately.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
     # --dry-run: show plan and exit
     if dry_run:
         _print_run_plan(cfg)
         raise typer.Exit()
-    
-    # --- Build fault campaign ---
-    try:
-        campaign = build_campaign(cfg)
-    except (NotImplementedError, ValueError) as exc:
-        typer.echo(f"[verminator] ERROR: {exc}", err=True)
-        raise typer.Exit(1)
-
-    typer.echo(f"[verminator] Config        : {config}")
-    typer.echo(f"[verminator] Top module    : {cfg.input.hw.top_module}")
-    typer.echo(f"[verminator] Campaign      : {campaign.summary()}")
-    typer.echo(f"[verminator] Results dir   : {layout.base_dir}")
-    if random_signals:
-        typer.echo(f"[verminator] Random signals: {random_signals}")
-    typer.echo()
-
-    # -----------------------------------------------------------------------
-    # Step 0: Firmware build (optional)
-    # -----------------------------------------------------------------------
-    #fw_result = build_firmware(cfg)
-    #if not fw_result.success:
-    #    _abort("Firmware build failed", fw_result.errors)
-    #if not fw_result.skipped:
-    #    typer.echo("[verminator] Firmware build OK")
 
     # -----------------------------------------------------------------------
     # Step 1: Golden Run
+    #   - List operations only need the netlist; they skip campaign building.
+    #   - The manual run builds the campaign first (fast config errors).
+    #   - The random/fill run verilates first, then injects generated targets.
     # -----------------------------------------------------------------------
+    campaign = None
+    if not is_list_op and plan is None:
+        try:
+            campaign = build_campaign(cfg)
+        except (NotImplementedError, ValueError) as exc:
+            typer.echo(f"[verminator] ERROR: {exc}", err=True)
+            raise typer.Exit(1)
+        typer.echo(f"[verminator] Config        : {config}")
+        typer.echo(f"[verminator] Top module    : {cfg.input.hw.top_module}")
+        typer.echo(f"[verminator] Campaign      : {campaign.summary()}")
+        typer.echo(f"[verminator] Results dir   : {layout.base_dir}")
+        typer.echo()
+    elif not is_list_op:
+        typer.echo(f"[verminator] Config        : {config}")
+        typer.echo(f"[verminator] Top module    : {cfg.input.hw.top_module}")
+        typer.echo(f"[verminator] Mode          : {plan.mode} ({plan.kind}, N={plan.count})")
+        typer.echo(f"[verminator] Results dir   : {layout.base_dir}")
+        typer.echo()
+
     typer.echo("[1/4] Verilate Golden model ...")
     golden_result = verilate_golden(cfg, layout)
     if not golden_result.success:
         _abort("Golden verilation failed", golden_result.errors)
 
-    # --list-signals: list injectable signals and exit after golden run
+    # --list-signals: list ALL injectable signals and exit
     if list_signals:
         _list_signals(cfg, layout, golden_result, debug=debug)
         raise typer.Exit()
-    
+
+    # --list-random-signals: list the FILTERED pool (what --random-* would use)
+    if list_random_signals:
+        _list_random_pool(cfg, layout, golden_result)
+        raise typer.Exit()
+
+    # --- Random/fill: extract signals, generate targets, build campaign now ---
+    if plan is not None:
+        campaign = _apply_random_plan(cfg, layout, golden_result, plan, debug=debug)
+        typer.echo(f"[verminator] Campaign      : {campaign.summary()}")
+        typer.echo()
+
     # -----------------------------------------------------------------------
     # Step 2: Generate
     # -----------------------------------------------------------------------
@@ -295,7 +400,13 @@ def _print_run_plan(cfg) -> None:
         for i, c in enumerate(fi.combinations, 1):
             typer.echo(f"\n    Combination {i}: {c.label}")
             for sig in c.signals:
-                wd = f"[{sig.sv_type.value}{sig.width}]" if sig.width else "(inherited)"
+                # width / sv_type may each be inherited from a matching target
+                type_part = sig.sv_type.value if sig.sv_type is not None else "?"
+                width_part = str(sig.width) if sig.width is not None else "?"
+                if sig.sv_type is None and sig.width is None:
+                    wd = "(inherited)"
+                else:
+                    wd = f"[{type_part}{width_part}]"
                 windows = (
                     ", ".join(f"[{w.begin}-{w.end}]" for w in sig.time_windows)
                     if sig.time_windows else "(entire simulation)"
@@ -320,6 +431,115 @@ def _print_run_plan(cfg) -> None:
             print_campaign(campaign)
         except Exception:
             pass
+
+def _apply_random_plan(cfg, layout, golden_result, plan, debug: bool):
+    """
+    Extract injectable signals from the golden netlist, generate random
+    targets/combinations per the plan, inject them into cfg, and build the
+    campaign. Returns the built Campaign (exits on error).
+    """
+    netlist = golden_result.netlist_file or find_netlist_json(layout.golden_build)
+    if netlist is None:
+        _abort("Random generation needs the golden netlist, but none was found.", [])
+
+    signals = extract_injectable_signals(netlist)
+    if not signals:
+        _abort("No injectable signals found in the netlist for random generation.", [])
+
+    fi = cfg.simulation.fault_injection
+    existing_items = len(fi.targets) + len(fi.combinations)
+    n_signals, n_combos, count_warnings = compute_counts(plan, existing_items)
+    for w in count_warnings:
+        typer.echo(f"[verminator] WARNING: {w}", err=True)
+
+    # Path exclusion only for single-signal generation in fill mode.
+    exclude_paths = frozenset()
+    if plan.mode == "fill" and plan.kind in ("signals", "mix"):
+        exclude_paths = frozenset(t.path for t in fi.targets)
+
+    try:
+        selection = generate_random(
+            signals,
+            n_signals=n_signals,
+            n_combos=n_combos,
+            seed=cfg.simulation.seed,
+            timeout_cycles=cfg.simulation.timeout_cycles,
+            rcfg=fi.random,
+            exclude_paths=exclude_paths,
+        )
+    except ValueError as exc:
+        _abort(f"Random generation failed: {exc}", [])
+
+    for w in selection.warnings:
+        typer.echo(f"[verminator] WARNING: {w}", err=True)
+
+    if plan.mode == "replace":
+        fi.targets = selection.targets
+        fi.combinations = selection.combinations
+    else:  # fill: append to existing
+        fi.targets = list(fi.targets) + selection.targets
+        fi.combinations = list(fi.combinations) + selection.combinations
+
+    if debug:
+        typer.echo(
+            f"[debug] Generated {len(selection.targets)} target(s), "
+            f"{len(selection.combinations)} combination(s); "
+            f"total items now {len(fi.targets) + len(fi.combinations)}."
+        )
+
+    try:
+        return build_campaign(cfg)
+    except (NotImplementedError, ValueError) as exc:
+        _abort(f"Campaign build failed after random generation: {exc}", [])
+
+def _list_random_pool(cfg: VerminatorConfig, layout: RunLayout, golden_result) -> None:
+    """
+    Print exactly the signals --random-*/--fill-* would draw from, using the
+    same filter (build_signal_pool) as the generator. This guarantees the
+    listing matches what random generation actually sees.
+    """
+    netlist = golden_result.netlist_file or find_netlist_json(layout.golden_build)
+    if netlist is None:
+        typer.echo("[verminator] No netlist JSON found - run golden verilation first.")
+        return
+
+    signals = extract_injectable_signals(netlist)
+    rcfg = cfg.simulation.fault_injection.random
+    pool = build_signal_pool(signals, rcfg)
+
+    scope = "internal only (direction NONE)" if rcfg.internal_only else "all signals (incl. ports)"
+
+    typer.echo()
+    typer.secho(
+        f"  Random pool ({len(pool)} signal(s), scope: {scope}):", bold=True
+    )
+    typer.echo("  " + "─" * 52)
+
+    if not pool:
+        typer.echo("\n  (empty - no signals match the current scope)")
+        typer.echo()
+        return
+
+    # Group by parent instance path, same style as --list-signals
+    groups: dict[str, list] = defaultdict(list)
+    for s in pool:
+        parts = s.path.split(".")
+        groups[".".join(parts[:-1])].append((parts[-1], s.dtype, s.width))
+
+    for parent, sigs in groups.items():
+        typer.echo()
+        typer.secho(f"  {parent}", bold=True)
+        for i, (name, dtype, width) in enumerate(sigs):
+            connector = "└──" if i == len(sigs) - 1 else "├──"
+            typer.echo(f"  {connector} {name:<16} {dtype:<8} [{width:>2}]")
+
+    typer.echo()
+    typer.echo(f"  → --random-signals max: {len(pool)}")
+    typer.echo(
+        f"  → combinations possible: "
+        f"{'yes' if len(pool) >= 2 else 'no (need >= 2 signals)'}"
+    )
+    typer.echo()
 
 def _list_signals(cfg: VerminatorConfig, layout: RunLayout, golden_result, debug: bool) -> None:
     """Parse the netlist JSON and print all injectable signals grouped by instance."""

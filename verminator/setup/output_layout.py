@@ -75,7 +75,7 @@ class RunLayout:
 
     # ------------------------------------------------------------------
     # Sub-directories inside 02_generate/
-    # ------------------------------------------e------------------------
+    # ------------------------------------------------------------------
     @property
     def generate_vlt(self) -> Path:
         """02_generate/vlt/ - Generated .vlt config files"""

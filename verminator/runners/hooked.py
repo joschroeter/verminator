@@ -31,7 +31,7 @@ from pathlib import Path
  
 from verminator.config.models import TbMode, VerminatorConfig
 from verminator.setup.output_layout import RunLayout
-from verminator.runners.golden import resolve_verilator_binary, _run_subprocess, _estimate_timeout
+from verminator.runners.golden import resolve_verilator_binary, _run_subprocess
 from verminator.setup.faultModel import FaultModelResult
 from verminator.setup.simWrapper import SimWrapperResult
 from verminator.setup.verilatorConfig import VltGenResult

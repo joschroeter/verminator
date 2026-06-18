@@ -119,8 +119,15 @@ def _case_body(effect: FaultEffect, c_type: CTypeInfo, indent: str = "        ")
         effect_stmt = f"return ~({xval});"
         comment = "// Bit-flip"
     else:
-        effect_stmt = f"return {xval};"
-        comment = f"// Unknown fault type: {effect.fault_type.value}"
+        # FaultType.RANDOM is resolved to a concrete type in build_campaign,
+        # so nothing unresolved should ever reach code generation. Fail loudly
+        # rather than emitting a silent pass-through (which injects no fault).
+        raise ValueError(
+            f"Cannot generate faultModel.cpp for fault_type "
+            f"'{effect.fault_type.value}' (path '{effect.path}'): expected a "
+            f"concrete type (bit_flip/stuck_at_0/stuck_at_1). "
+            f"FaultType.RANDOM must be resolved before code generation."
+        )
 
     lines.append(f"{indent}{comment}")
     if time_cond:

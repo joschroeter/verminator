@@ -188,8 +188,11 @@ def extract_injectable_signals(netlist_path: Path) -> list[SignalInfo]:
     the flat module hierarchy.
 
     A signal is considered injectable if:
-    - varType is VAR or WIRE  (internal signals, not ports)
-    - direction is NONE       (not an input/output port)
+    - varType is VAR, WIRE, or PORT
+    - direction is NONE, OUTPUT, or INPUT
+    - it lives at least one instance deep (path depth >= 3); signals declared
+      directly in the top module are NOT injectable (the Verilator extension
+      does not support them).
 
     Parameters
     ----------
@@ -216,8 +219,14 @@ def extract_injectable_signals(netlist_path: Path) -> list[SignalInfo]:
             if ntype == "VAR":
                 var_type  = stmt.get("varType", "")
                 direction = stmt.get("direction", "NONE")
+                # Top-level signals (declared directly in the top module) are
+                # NOT injectable - the Verilator extension only supports signals
+                # inside instantiated submodules. ``hierarchy`` is [top_name]
+                # while walking the top module (length 1); any injectable signal
+                # lives at least one instance deep (length >= 2).
                 if (var_type in _INJECTABLE_VAR_TYPES
-                        and direction.upper() in _INJECTABLE_DIRECTIONS):
+                        and direction.upper() in _INJECTABLE_DIRECTIONS
+                        and len(hierarchy) >= 2):
                     signals.append(SignalInfo(
                         path=".".join(hierarchy + [nname]),
                         dtype=stmt.get("dtypeName", "logic"),

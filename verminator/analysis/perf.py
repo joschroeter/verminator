@@ -42,10 +42,10 @@ def _read_perf_json(path: Path) -> dict | None:
         return None
 
 
-def _cycles_per_second(sim_time_s: float, sim_cycles: int) -> float:
+def _ticks_per_second(sim_time_s: float, sim_ticks: int) -> float:
     if sim_time_s <= 0:
         return 0.0
-    return sim_cycles / sim_time_s
+    return sim_ticks / sim_time_s
 
 
 def build_perf_summary(
@@ -95,9 +95,9 @@ def build_perf_summary(
         return sum(vals) / len(vals) if vals else 0.0
 
     golden_time = golden_perf.get("sim_wall_time_s", 0.0) if golden_perf else 0.0
-    golden_cycles = golden_perf.get("sim_cycles", timeout_cycles) if golden_perf else timeout_cycles
+    golden_ticks = golden_perf.get("sim_time", timeout_cycles) if golden_perf else timeout_cycles
     avg_fi_time   = avg_fi("sim_wall_time_s")
-    avg_fi_cycles = avg_fi("sim_cycles") or timeout_cycles
+    avg_fi_ticks  = avg_fi("sim_time") or timeout_cycles
 
     # ── Write CSV ─────────────────────────────────────────────────────────
     layout.create_phase("simulation")
@@ -107,26 +107,26 @@ def build_perf_summary(
         w = csv.writer(f)
 
         # Header rows
-        w.writerow(["Run", "Compile Time (s)", "Sim Time (s)", "Cycles/s"])
+        w.writerow(["Run", "Compile Time (s)", "Sim Time (s)", "Sim ticks/s"])
         w.writerow([
             "Golden Run",
             round(compile_time_s, 3),
             round(golden_time, 4),
-            round(_cycles_per_second(golden_time, golden_cycles), 1),
+            round(_ticks_per_second(golden_time, golden_ticks), 1),
         ])
         if fi_runs:
             w.writerow([
                 "Average FI",
                 round(compile_time_s, 3),
                 round(avg_fi_time, 4),
-                round(_cycles_per_second(avg_fi_time, avg_fi_cycles), 1),
+                round(_ticks_per_second(avg_fi_time, avg_fi_ticks), 1),
             ])
 
         # Separator
         w.writerow(["---", "---", "---", "---"])
 
         # Per-run detail header
-        w.writerow(["Config", "Run ID", "Compile Time (s)", "Sim Time (s)", "Cycles/s"])
+        w.writerow(["Config", "Run ID", "Compile Time (s)", "Sim Time (s)", "Sim ticks/s"])
 
         # Golden detail row
         if golden_perf:
@@ -135,19 +135,19 @@ def build_perf_summary(
                 "golden",
                 round(compile_time_s, 3),
                 round(golden_time, 4),
-                round(_cycles_per_second(golden_time, golden_cycles), 1),
+                round(_ticks_per_second(golden_time, golden_ticks), 1),
             ])
 
         # FI run rows
         for run in fi_runs:
             sim_t  = run.get("sim_wall_time_s", 0.0)
-            cycles = run.get("sim_cycles", timeout_cycles)
+            ticks  = run.get("sim_time", timeout_cycles)
             w.writerow([
                 config_name,
                 run.get("run_id", "?"),
                 round(compile_time_s, 3),
                 round(sim_t, 4),
-                round(_cycles_per_second(sim_t, cycles), 1),
+                round(_ticks_per_second(sim_t, ticks), 1),
             ])
 
     print(f"[verminator] Performance summary : {summary_path}")
