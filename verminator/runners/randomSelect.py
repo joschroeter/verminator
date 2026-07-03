@@ -109,15 +109,19 @@ def _make_target(
 
 def _make_combination(
     rng: random.Random,
-    pool: list[SignalInfo],
+    by_base: dict[str, list[SignalInfo]],
+    base_names: list[str],
     timeout_cycles: int,
     rcfg: RandomConfig,
     index: int,
 ) -> FaultCombination:
-    hi = min(rcfg.max_combo_size, len(pool))
+    # Pick distinct signal NAMES first (the extension can't inject the same
+    # name twice in one run), then one instance per chosen name.
+    hi = min(rcfg.max_combo_size, len(base_names))
     lo = min(rcfg.min_combo_size, hi)
     size = rng.randint(lo, hi)
-    chosen = rng.sample(pool, size)               # distinct within the combo
+    chosen_bases = rng.sample(base_names, size)
+    chosen = [rng.choice(by_base[b]) for b in chosen_bases]
     window = _random_window(rng, timeout_cycles, rcfg)
     signals = [
         CombinationSignal(
@@ -198,26 +202,37 @@ def generate_random(
     # --- Combinations (always from the full pool) ---
     combinations: list[FaultCombination] = []
     if n_combos > 0:
-        if len(full_pool) < 2:
+        # Group by signal name: a combination may use each name at most once
+        # (the extension can't inject the same name twice in one run).
+        by_base: dict[str, list[SignalInfo]] = {}
+        for s in full_pool:
+            by_base.setdefault(s.path.split(".")[-1], []).append(s)
+        base_names = sorted(by_base)
+
+        if len(base_names) < 2:
             raise ValueError(
-                f"Cannot build combinations: only {len(full_pool)} injectable "
-                f"signal(s) available, need at least 2."
+                f"Cannot build combinations: need at least 2 distinct signal "
+                f"names (the Verilator extension cannot inject the same name "
+                f"twice in one run, even across instances), but only "
+                f"{len(base_names)} distinct name(s) are available in the pool. "
+                f"Try --all-signals to widen the pool."
             )
-        max_unique = _max_unique_combos(len(full_pool), rcfg)
+
+        max_unique = _max_unique_combos(by_base, rcfg)
         if n_combos > max_unique:
             warnings.append(
                 f"Requested {n_combos} combination(s) but only {max_unique} "
-                f"unique combination(s) are possible from {len(full_pool)} "
-                f"signals; some combinations will be duplicated."
+                f"unique combination(s) are possible from {len(base_names)} "
+                f"distinct signal name(s); some combinations will be duplicated."
             )
 
         seen_sets: set[frozenset[str]] = set()
         for i in range(n_combos):
-            combo = _make_combination(rng, full_pool, timeout_cycles, rcfg, i)
+            combo = _make_combination(rng, by_base, base_names, timeout_cycles, rcfg, i)
             key = frozenset(s.path for s in combo.signals)
             attempts = 0
             while key in seen_sets and len(seen_sets) < max_unique and attempts < 20:
-                combo = _make_combination(rng, full_pool, timeout_cycles, rcfg, i)
+                combo = _make_combination(rng, by_base, base_names, timeout_cycles, rcfg, i)
                 key = frozenset(s.path for s in combo.signals)
                 attempts += 1
             seen_sets.add(key)
@@ -228,12 +243,26 @@ def generate_random(
     )
 
 
-def _max_unique_combos(pool_size: int, rcfg: RandomConfig) -> int:
-    """Number of distinct signal-sets of size [min_combo_size, max_combo_size]."""
-    from math import comb
-    hi = min(rcfg.max_combo_size, pool_size)
+def _max_unique_combos(by_base: dict[str, list[SignalInfo]], rcfg: RandomConfig) -> int:
+    """
+    Number of distinct combinations (distinct full-path sets, each using every
+    signal name at most once) of size [min_combo_size, max_combo_size].
+
+    A size-k combination picks k distinct names and one instance per name, so
+    the count is the elementary symmetric polynomial e_k of the per-name
+    instance counts, summed over the allowed sizes.
+    """
+    counts = [len(v) for v in by_base.values()]   # instances per name
+    n = len(counts)
+    # e[k] = sum over k-subsets of names of the product of their instance counts
+    e = [0] * (n + 1)
+    e[0] = 1
+    for c in counts:
+        for k in range(n, 0, -1):
+            e[k] += e[k - 1] * c
+    hi = min(rcfg.max_combo_size, n)
     lo = min(rcfg.min_combo_size, hi)
-    return sum(comb(pool_size, k) for k in range(lo, hi + 1))
+    return sum(e[k] for k in range(lo, hi + 1))
 
 
 # ---------------------------------------------------------------------------
