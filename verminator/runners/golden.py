@@ -105,16 +105,23 @@ def resolve_verilator_binary(config_path: Path | None) -> Path:
 # ---------------------------------------------------------------------------
 def find_netlist_json(build_dir: Path) -> Path | None:
     """
-    Find the *Verminator_tree.json (or any *_tree.json) in the build directory.
+    Find the Verilator AST netlist JSON in the build directory.
 
-    Verilator names the file ``V<top>Verminator_tree.json`` when the
-    Verminator extension is active, or ``V<top>__hier.json`` in plain mode.
+    ``verilator --json-only`` writes ``V<top>.tree.json`` (the NETLIST AST that
+    signal extraction parses) alongside ``V<top>.tree.meta.json`` (source-file
+    metadata only — NOT the tree). This matches the tree and never the meta file.
+    The ``*.tree.json`` glob also subsumes the legacy
+    ``V<top>Verminator.tree.json`` name; ``*__hier.json`` covers plain
+    ``--hierarchical`` output.
 
-    Returns None if no file is found.
+    Returns None if no netlist tree is found.
     """
-    # Prefer Verminator-specific file
-    for pattern in ["*Verminator.tree.json", "*_tree.json", "*__hier.json", "*.json"]:
-        candidates = list(build_dir.glob(pattern))
+    for pattern in ["*.tree.json", "*__hier.json"]:
+        candidates = sorted(
+            p for p in build_dir.glob(pattern)
+            # Guard against ".tree.meta.json" ever sneaking through a future glob.
+            if not p.name.endswith(".tree.meta.json")
+        )
         if candidates:
             return candidates[0]
     return None
@@ -197,7 +204,7 @@ def extract_injectable_signals(netlist_path: Path) -> list[SignalInfo]:
     Parameters
     ----------
     netlist_path:
-        Path to the *Verminator_tree.json file.
+        Path to the ``V<top>.tree.json`` netlist AST file.
 
     Returns
     -------
@@ -305,7 +312,7 @@ def verilate_golden(
     Returns
     -------
     GoldenResult
-        On success, ``netlist_file`` points to the *_tree.json.
+        On success, ``netlist_file`` points to the ``V<top>.tree.json``.
     """
     # --- Mock mode ---
     if mock:
@@ -366,7 +373,7 @@ def verilate_golden(
             stdout=result.stdout,
             stderr=result.stderr,
             returncode=result.returncode,
-            errors=["Verilator ran successfully but no *_tree.json was found in build dir."],
+            errors=["Verilator ran successfully but no V<top>.tree.json was found in build dir."],
         )
 
     print(f"[verminator] Netlist JSON     : {netlist_file}")
