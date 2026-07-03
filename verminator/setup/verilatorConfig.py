@@ -38,9 +38,19 @@ from verminator.setup.output_layout import RunLayout
 # ---------------------------------------------------------------------------
 # Callback name
 # ---------------------------------------------------------------------------
-def get_callback_name(width: int) -> str:
-    """Return the DPI callback name for a given signal width (fault_<width>)."""
-    return f"fault_{width}"
+_BIT_SHAPE_SUFFIX = {"whole": "", "pos": "_bitpos", "range": "_bitrange"}
+
+
+def get_callback_name(width: int, bit_shape: str = "whole") -> str:
+    """Return the DPI callback name for a signal.
+
+    The bit-selection shape is part of the name because it changes the callback
+    signature the Verilator DPI-hook extension generates (whole signal → no bit
+    args; -bit-pos → one bitPos arg; -bit-range → bitStartPos+bitEndPos). Signals
+    that share a width but differ in shape must therefore map to distinct C
+    functions, otherwise they would call the same symbol with incompatible ABIs.
+    """
+    return f"fault_{width}{_BIT_SHAPE_SUFFIX[bit_shape]}"
 
 
 # ---------------------------------------------------------------------------
@@ -127,14 +137,21 @@ def _build_hook_entries(campaign: Campaign) -> list[DpiHookEntry]:
     entries: list[DpiHookEntry] = []
     for path in campaign.unique_paths():
         width = campaign.width_for_path(path)
-        callback = get_callback_name(width)
+        eff = campaign.effect_for_path(path)
+        shape = eff.bit_shape if eff is not None else "whole"
+        callback = get_callback_name(width, shape)
 
+        # Emit a bit selector ONLY when the config explicitly asked for one.
+        # A whole-signal injection carries no -bit-pos/-bit-range, so the
+        # extension generates the 3-argument callback (id, trigger, value) that
+        # faultModel.cpp matches. Emitting a spurious -bit-range would inject
+        # extra bitStartPos/bitEndPos arguments and shift the value argument.
         bit_pos: int | None = None
         bit_range: tuple[int, int] | None = None
-        if width == 1:
-            bit_pos = 0
-        else:
-            bit_range = (width - 1, 0)
+        if shape == "pos":
+            bit_pos = eff.bit
+        elif shape == "range":
+            bit_range = tuple(eff.bit_range)
 
         entries.append(DpiHookEntry(
             callback=callback,

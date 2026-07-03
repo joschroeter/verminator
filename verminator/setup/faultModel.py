@@ -36,47 +36,98 @@ from pathlib import Path
 from verminator.config.models import FaultType, SVType, VerminatorConfig
 from verminator.runners.campaign import Campaign, FaultEffect
 from verminator.setup.output_layout import RunLayout
-from verminator.setup.verilatorConfig import VltGenResult
+from verminator.setup.verilatorConfig import VltGenResult, get_callback_name
 
 
 # ---------------------------------------------------------------------------
 # C type resolution
 # ---------------------------------------------------------------------------
+# 4-state SystemVerilog types cross the DPI boundary as svLogicVecVal arrays
+# (an {aval,bval} pair per 32-bit chunk); 2-state ``bit`` vectors use
+# svBitVecVal (plain uint32 chunks). The integer atom types are passed by value.
+_FOURSTATE = {SVType.LOGIC, SVType.REG, SVType.WIRE}
+
+
 @dataclass(frozen=True)
 class CTypeInfo:
+    """C typing + value access for one fault_<width> callback.
+
+    return_type: C return type (mirrors the DPI import decl Verilator emits from
+                 the target signal's dtype: ``int`` for <=32 bits, ``long long``
+                 for 33-64).
+    value_param: the *last* callback parameter carrying the current signal value.
+                 For packed vectors this is a ``const svLogicVecVal*`` /
+                 ``const svBitVecVal*`` POINTER, not a by-value scalar.
+    value_expr:  a plain 64-bit integer expression usable in the case bodies.
+    conv_line:   optional local declaration materialising ``value_expr`` from the
+                 packed pointer (None when the value already is a scalar).
+    """
     return_type: str
-    input_type: str
-    by_value: bool
-
-
-_SVTYPE_MAP: dict[SVType, CTypeInfo] = {
-    SVType.BYTE:     CTypeInfo("uint8_t",  "const uint8_t x",  True),
-    SVType.SHORTINT: CTypeInfo("uint16_t", "const uint16_t x", True),
-    SVType.INT:      CTypeInfo("uint32_t", "const uint32_t x", True),
-    SVType.LONGINT:  CTypeInfo("uint64_t", "const uint64_t x", True),
-}
+    value_param: str
+    value_expr: str
+    conv_line: str | None = None
 
 
 def resolve_c_type(sv_type: SVType, width: int) -> CTypeInfo:
-    """Resolve C return and input types for a signal."""
+    """Resolve C return type + value access matching the DPI-hook ABI.
+
+    The Verilator DPI-hook extension gives the callback's trailing value argument
+    the SAME dtype as the hooked signal:
+        * 4-state packed vector (logic/reg/wire) -> const svLogicVecVal*
+        * 2-state packed vector (bit)            -> const svBitVecVal*
+        * width 1                                -> svLogic / svBit scalar
+        * int/byte/shortint/longint atoms        -> by value
+    Reproducing that here is what keeps faultModel.cpp binary-compatible with the
+    generated wrapper instead of receiving a raw pointer where it expects a value.
+    """
     if width > 64:
         raise ValueError(f"Signal width {width} > 64 bits is not yet supported.")
-    if sv_type in _SVTYPE_MAP:
-        return _SVTYPE_MAP[sv_type]
+
+    # Integer atom types: passed by value.
+    if sv_type == SVType.BYTE:
+        return CTypeInfo("char", "char x", "((uint64_t)(uint8_t)x)")
+    if sv_type == SVType.SHORTINT:
+        return CTypeInfo("short", "short x", "((uint64_t)(uint16_t)x)")
+    if sv_type == SVType.INT:
+        return CTypeInfo("int", "int x", "((uint64_t)(uint32_t)x)")
+    if sv_type == SVType.LONGINT:
+        return CTypeInfo("long long", "long long x", "((uint64_t)x)")
+
+    ret = "long long" if width > 32 else "int"
+
+    # Width-1 signals cross as a scalar (svLogic/svBit), by value.
     if width == 1:
-        return CTypeInfo("int", "svBit x", by_value=True)
-    elif width <= 8:
-        return CTypeInfo("uint8_t", "const uint8_t x", by_value=True)
-    elif width <= 16:
-        return CTypeInfo("uint16_t", "const uint16_t x", by_value=True)
-    elif width <= 32:
-        return CTypeInfo("uint32_t", "const uint32_t x", by_value=True)
-    else:  # 33-64
-        return CTypeInfo("uint64_t", "const uint64_t x", by_value=True)
+        scalar = "svLogic" if sv_type in _FOURSTATE else "svBit"
+        return CTypeInfo(ret, f"{scalar} x", "((uint64_t)x)")
+
+    # Packed 2-64 bit vector: a pointer that must be dereferenced.
+    if sv_type in _FOURSTATE:
+        param = "const svLogicVecVal* x"
+        if width > 32:
+            conv = "const uint64_t xv = (uint64_t)x[0].aval | ((uint64_t)x[1].aval << 32);"
+        else:
+            conv = "const uint64_t xv = (uint64_t)x[0].aval;"
+    else:  # 2-state bit vector
+        param = "const svBitVecVal* x"
+        if width > 32:
+            conv = "const uint64_t xv = (uint64_t)x[0] | ((uint64_t)x[1] << 32);"
+        else:
+            conv = "const uint64_t xv = (uint64_t)x[0];"
+    return CTypeInfo(ret, param, "xv", conv)
 
 
-def _x_deref(c_type: CTypeInfo) -> str:
-    return "x" if c_type.by_value else "*x"
+def _bit_params(bit_shape: str) -> str:
+    """DPI bit-position parameters the extension inserts before the value.
+
+    Must mirror the .vlt hook: whole-signal → none; -bit-pos → single ``bitPos``;
+    -bit-range → ``bitStartPos`` + ``bitEndPos``. Trailing separator included so
+    it slots straight into the signature.
+    """
+    if bit_shape == "pos":
+        return "int bitPos, "
+    if bit_shape == "range":
+        return "int bitStartPos, int bitEndPos, "
+    return ""
 
 
 def _stuck1_value(width: int) -> str:
@@ -105,7 +156,7 @@ def _time_condition(windows: list) -> str | None:
 # Case body generation
 # ---------------------------------------------------------------------------
 def _case_body(effect: FaultEffect, c_type: CTypeInfo, indent: str = "        ") -> list[str]:
-    xval = _x_deref(c_type)
+    xval = c_type.value_expr
     time_cond = _time_condition(effect.time_windows)
     lines: list[str] = []
 
@@ -145,18 +196,23 @@ def _case_body(effect: FaultEffect, c_type: CTypeInfo, indent: str = "        ")
 # ---------------------------------------------------------------------------
 # Function generation
 # ---------------------------------------------------------------------------
-def _generate_function(width: int, effects: list[FaultEffect]) -> list[str]:
-    """Render one fault_<width> function covering all effects of that width."""
+def _generate_function(width: int, bit_shape: str, effects: list[FaultEffect]) -> list[str]:
+    """Render one fault_<width>[_bitpos|_bitrange] function.
+
+    Covers all effects that share the same width AND bit-selection shape (they
+    share one DPI callback symbol and therefore one signature).
+    """
     c_type = resolve_c_type(effects[0].sv_type, width)
-    xval = _x_deref(c_type)
-    callback = f"fault_{width}"
+    callback = get_callback_name(width, bit_shape)
 
     signature = (
         f'extern "C" {c_type.return_type} {callback}'
-        f"(int id, svBit trigger, {c_type.input_type})"
+        f"(int id, svBit trigger, {_bit_params(bit_shape)}{c_type.value_param})"
     )
 
     lines = [signature + " {"]
+    if c_type.conv_line:
+        lines.append(f"    {c_type.conv_line}")
     lines.append("    switch (id)")
     lines.append("    {")
 
@@ -167,7 +223,7 @@ def _generate_function(width: int, effects: list[FaultEffect]) -> list[str]:
         lines.append("        break;")
 
     lines.append("    default:")
-    lines.append(f"        return {xval};")
+    lines.append(f"        return {c_type.value_expr};")
     lines.append("    }")
     lines.append("}")
     return lines
@@ -177,15 +233,20 @@ def _generate_function(width: int, effects: list[FaultEffect]) -> list[str]:
 # Full file generation
 # ---------------------------------------------------------------------------
 def _render_fault_model(campaign: Campaign) -> str:
-    by_width: dict[int, list[FaultEffect]] = defaultdict(list)
+    # Group by (width, bit_shape): each pair is one DPI callback symbol with its
+    # own signature. Sorted so 'whole' comes before the bit-selected variants.
+    by_callback: dict[tuple[int, str], list[FaultEffect]] = defaultdict(list)
     for eff in campaign.effects:
-        by_width[eff.width].append(eff)
+        by_callback[(eff.width, eff.bit_shape)].append(eff)
 
     lines: list[str] = [
         "// faultModel.cpp",
         "// Generated by Verminator - do not edit manually.",
         "//",
-        "// One function per signal width: fault_<width>.",
+        "// One function per (signal width, bit-selection shape):",
+        "//   fault_<width>          - whole signal (value: svLogicVecVal*/scalar)",
+        "//   fault_<width>_bitpos   - single bit   (adds int bitPos)",
+        "//   fault_<width>_bitrange - bit range    (adds int bitStartPos, bitEndPos)",
         "// The 'id' parameter is the effect case_id.",
         "// Each case applies one (signal, fault_type, time_windows) effect.",
         "",
@@ -195,8 +256,8 @@ def _render_fault_model(campaign: Campaign) -> str:
         "",
     ]
 
-    for width in sorted(by_width.keys()):
-        lines += _generate_function(width, by_width[width])
+    for width, shape in sorted(by_callback.keys()):
+        lines += _generate_function(width, shape, by_callback[(width, shape)])
         lines.append("")
 
     return "\n".join(lines)

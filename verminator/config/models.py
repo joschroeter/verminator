@@ -167,6 +167,52 @@ class TimeWindow(BaseModel):
             )
         return self
 
+def _validate_bitsel(
+    bit: int | None,
+    bit_range: tuple[int, int] | None,
+) -> None:
+    """Validate a bit / bit_range selection (mutually exclusive, well-formed).
+
+    Bound checks against the signal width are done later (in the campaign
+    builder) because a combination signal may inherit its width from a target.
+    """
+    if bit is not None and bit_range is not None:
+        raise ValueError(
+            "specify either 'bit' (single bit) or 'bit_range' ([hi, lo]), not both"
+        )
+    if bit is not None and bit < 0:
+        raise ValueError(f"bit index {bit} must be >= 0")
+    if bit_range is not None:
+        hi, lo = bit_range
+        if lo < 0:
+            raise ValueError(f"bit_range low index {lo} must be >= 0")
+        if hi < lo:
+            raise ValueError(
+                f"bit_range must be [hi, lo] with hi >= lo, got [{hi}, {lo}]"
+            )
+
+
+def _validate_bitsel_bounds(
+    bit: int | None,
+    bit_range: tuple[int, int] | None,
+    width: int,
+    path: str,
+) -> None:
+    """Check a bit / bit_range selection fits within the signal width."""
+    if bit is not None and bit >= width:
+        raise ValueError(
+            f"bit index {bit} out of range for signal '{path}' of width {width} "
+            f"(valid: 0..{width - 1})"
+        )
+    if bit_range is not None:
+        hi, _lo = bit_range
+        if hi >= width:
+            raise ValueError(
+                f"bit_range high index {hi} out of range for signal '{path}' of "
+                f"width {width} (valid: 0..{width - 1})"
+            )
+
+
 def _validate_injectable_path(path: str) -> str:
     """
     Reject top-level signals: only signals inside an instantiated submodule
@@ -221,6 +267,20 @@ class FaultTarget(BaseModel):
         default_factory=list,
         description="Restrict injection to these cycle ranges. Empty = whole sim.",
     )
+    bit: int | None = Field(
+        default=None,
+        description=(
+            "Inject into this SINGLE bit index only (emits -bit-pos). Mutually "
+            "exclusive with bit_range. Omit both to inject the whole signal."
+        ),
+    )
+    bit_range: tuple[int, int] | None = Field(
+        default=None,
+        description=(
+            "Inject into this [hi, lo] bit range only (emits -bit-range). "
+            "Mutually exclusive with bit. Omit both to inject the whole signal."
+        ),
+    )
 
     @property
     def label(self) -> str:
@@ -230,6 +290,12 @@ class FaultTarget(BaseModel):
     @classmethod
     def _check_injectable_path(cls, v: str) -> str:
         return _validate_injectable_path(v)
+
+    @model_validator(mode="after")
+    def _check_bitsel(self) -> FaultTarget:
+        _validate_bitsel(self.bit, self.bit_range)
+        _validate_bitsel_bounds(self.bit, self.bit_range, self.width, self.path)
+        return self
 
 # ---------------------------------------------------------------------------
 # Simulation – Fault Injection – Combination (multi-signal)
@@ -256,11 +322,32 @@ class CombinationSignal(BaseModel):
         default_factory=list,
         description="Restrict injection to these cycle ranges. Empty = whole sim.",
     )
+    bit: int | None = Field(
+        default=None,
+        description=(
+            "Inject into this SINGLE bit index only (emits -bit-pos). Mutually "
+            "exclusive with bit_range. Omit both to inject the whole signal."
+        ),
+    )
+    bit_range: tuple[int, int] | None = Field(
+        default=None,
+        description=(
+            "Inject into this [hi, lo] bit range only (emits -bit-range). "
+            "Mutually exclusive with bit. Omit both to inject the whole signal."
+        ),
+    )
 
     @field_validator("path")
     @classmethod
     def _check_injectable_path(cls, v: str) -> str:
         return _validate_injectable_path(v)
+
+    @model_validator(mode="after")
+    def _check_bitsel(self) -> CombinationSignal:
+        # Bound check against width happens in the campaign builder, since width
+        # may be inherited from a matching target.
+        _validate_bitsel(self.bit, self.bit_range)
+        return self
 
 class FaultCombination(BaseModel):
     """
@@ -291,6 +378,22 @@ class FaultCombination(BaseModel):
         if self.name:
             return self.name
         return "+".join(s.path.split(".")[-1] for s in self.signals)
+
+    @model_validator(mode="after")
+    def _distinct_signal_names(self) -> FaultCombination:
+        # The Verilator extension cannot inject the same signal NAME more than
+        # once in a single run, even across different instances. So every
+        # signal in a combination must have a distinct leaf name.
+        names = [s.path.split(".")[-1] for s in self.signals]
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            raise ValueError(
+                f"combination contains signals that share the same name "
+                f"({', '.join(dupes)}); the Verilator extension cannot inject "
+                f"the same signal name twice in one run, even across instances. "
+                f"Use signals with distinct names per combination."
+            )
+        return self
 
 # ---------------------------------------------------------------------------
 # Simulation – Fault Injection – Random generation

@@ -194,6 +194,42 @@ signals = [
 ]
 ```
 
+### Bit-level targeting (optional)
+
+By default a fault is applied to the **whole signal**. To restrict a fault to a
+single bit or a contiguous bit range, add `bit` or `bit_range` to a target or a
+combination signal (they are mutually exclusive):
+
+```toml
+# Fault only bit 5 of the register
+[[simulation.fault_injection.targets]]
+path        = "tb_counter.uut.cut.count_reg"
+sv_type     = "logic"
+width       = 64
+fault_types = ["stuck_at_1"]
+bit         = 5                 # single bit  -> emits -bit-pos 5
+
+# Fault only bits [15:8]
+[[simulation.fault_injection.targets]]
+path        = "tb_counter.uut1.cut.count_reg"
+sv_type     = "logic"
+width       = 64
+fault_types = ["bit_flip"]
+bit_range   = [15, 8]           # [hi, lo]     -> emits -bit-range "15:8"
+```
+
+Notes:
+
+- **Omit both** `bit` and `bit_range` to fault the entire signal (the default,
+  and the common case).
+- `bit` / `bit_range` must fit inside `width` (`0 <= lo <= hi < width`).
+- A given signal path must use **one** consistent selection everywhere it
+  appears (across targets and combinations); a conflicting selection for the
+  same path is rejected at build time.
+- The selection is threaded straight into the generated `fault_config.vlt`
+  (`-bit-pos` / `-bit-range`) and the matching `faultModel.cpp` callback. See
+  [How the DPI callback signature is derived](#how-the-dpi-callback-signature-is-derived).
+
 ### Testbench modes
 
 | Mode | You provide | Verminator generates |
@@ -243,12 +279,42 @@ verminator example <name>
 
 ---
 
+## How the DPI callback signature is derived
+
+Verminator generates **two** artifacts that must agree on a single C ABI: the
+`fault_config.vlt` hook directives (consumed by the Verilator DPI-hook
+extension) and the `faultModel.cpp` callback definitions. The extension builds
+the callback's parameter list from the hook directive, so Verminator emits both
+from the same rules:
+
+| Config | `.vlt` directive | Callback signature |
+|---|---|---|
+| no `bit` / `bit_range` | *(none)* | `fault_<w>(int id, svBit trigger, <value>)` |
+| `bit = N` | `-bit-pos N` | `fault_<w>_bitpos(int id, svBit trigger, int bitPos, <value>)` |
+| `bit_range = [hi, lo]` | `-bit-range "hi:lo"` | `fault_<w>_bitrange(int id, svBit trigger, int bitStartPos, int bitEndPos, <value>)` |
+
+Two consequences worth knowing:
+
+- **The bit-selection shape is part of the callback name** (`_bitpos` /
+  `_bitrange` suffix). Signals that share a width but differ in shape would
+  otherwise call the *same* C symbol with incompatible argument lists — encoding
+  the shape in the name gives each signature its own function.
+- **`<value>` is a pointer for packed vectors**, not a by-value scalar:
+  `const svLogicVecVal*` for 4-state types (`logic`/`reg`/`wire`, accessed via
+  `.aval`) and `const svBitVecVal*` for 2-state `bit`. The generated body
+  dereferences it into a `uint64_t` before applying the fault. (Emitting a
+  spurious `-bit-range` for a whole-signal target used to shift every argument
+  by one, so the callback read a bit index where it expected the value.)
+
+---
+
 ## Current status
 
 Verminator is under active development. What works today:
 
 - Golden verilation and signal discovery
 - Custom-depth campaigns (single targets + multi-signal combinations)
+- Whole-signal, single-bit (`bit`) and bit-range (`bit_range`) targeting
 - Bit-flip / stuck-at-0 / stuck-at-1 with time windows
 - Parallel per-run execution
 - Waveforms and performance summary

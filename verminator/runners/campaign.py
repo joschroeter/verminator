@@ -52,6 +52,7 @@ from verminator.config.models import (
     SVType,
     TimeWindow,
     VerminatorConfig,
+    _validate_bitsel_bounds,
 )
 from verminator.setup.output_layout import RunLayout
 
@@ -73,6 +74,18 @@ class FaultEffect:
     sv_type: SVType
     time_windows: list[TimeWindow] = field(default_factory=list)
     label: str = ""
+    # Bit selection (None/None = inject the whole signal).
+    bit: int | None = None
+    bit_range: tuple[int, int] | None = None
+
+    @property
+    def bit_shape(self) -> str:
+        """'whole', 'pos' or 'range' – determines the DPI callback signature."""
+        if self.bit is not None:
+            return "pos"
+        if self.bit_range is not None:
+            return "range"
+        return "whole"
 
     def to_dict(self) -> dict:
         return {
@@ -81,6 +94,8 @@ class FaultEffect:
             "fault_type": self.fault_type.value,
             "width": self.width,
             "sv_type": self.sv_type.value,
+            "bit": self.bit,
+            "bit_range": list(self.bit_range) if self.bit_range else None,
             "time_windows": [
                 {"begin": w.begin, "end": w.end} for w in self.time_windows
             ],
@@ -171,6 +186,13 @@ class Campaign:
                 return e.width
         return 1
 
+    def effect_for_path(self, path: str) -> FaultEffect | None:
+        """Return the first effect targeting a given signal path."""
+        for e in self.effects:
+            if e.path == path:
+                return e
+        return None
+
     def summary(self) -> str:
         if not self.runs:
             return "Campaign (0 runs)"
@@ -258,6 +280,9 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
 
     effects: list[FaultEffect] = []
     effect_index: dict[tuple, FaultEffect] = {}
+    # Remember the (bit, bit_range) selection chosen for each path so conflicting
+    # selections for the same signal are rejected.
+    path_bitsel: dict[str, tuple[int | None, tuple[int, int] | None]] = {}
 
     def get_or_create_effect(
         path: str,
@@ -266,7 +291,21 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
         sv_type: SVType,
         windows: list[TimeWindow],
         label: str,
+        bit: int | None = None,
+        bit_range: tuple[int, int] | None = None,
     ) -> FaultEffect:
+        # A signal path must use ONE consistent bit selection everywhere (it maps
+        # to a single DPI hook). Reject conflicting selections across targets /
+        # combination signals for the same path.
+        prev = path_bitsel.get(path)
+        if prev is not None and prev != (bit, bit_range):
+            raise ValueError(
+                f"signal '{path}' is injected with conflicting bit selections "
+                f"{prev} and {(bit, bit_range)}; a signal can only have one "
+                f"bit / bit_range selection across all targets and combinations."
+            )
+        path_bitsel[path] = (bit, bit_range)
+
         key = (path, fault_type, _window_key(windows))
         if key in effect_index:
             return effect_index[key]
@@ -278,6 +317,8 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
             sv_type=sv_type,
             time_windows=list(windows),
             label=label,
+            bit=bit,
+            bit_range=bit_range,
         )
         effects.append(eff)
         effect_index[key] = eff
@@ -296,6 +337,7 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
                 eff = get_or_create_effect(
                     target.path, fault_type, target.width,
                     target.sv_type, wlist, target.label,
+                    bit=target.bit, bit_range=target.bit_range,
                 )
                 idx = len(runs)
                 runs.append(FaultRun(
@@ -331,11 +373,15 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
             # to the combination-level windows; otherwise whole simulation.
             windows = sig.time_windows or combo.time_windows
 
+            # Bit selection may reference an inherited width, so bound-check now.
+            _validate_bitsel_bounds(sig.bit, sig.bit_range, width, sig.path)
+
             sig_fault_type = resolve_fault_type(sig.fault_type)
             eff = get_or_create_effect(
                 sig.path, sig_fault_type, width, sv_type,
                 windows,
                 f"{sig.path.split('.')[-1]} - {sig_fault_type.value}",
+                bit=sig.bit, bit_range=sig.bit_range,
             )
             hooks.append(Hook(path=sig.path, case_id=eff.case_id))
             sig_labels.append(f"{sig.path.split('.')[-1]}={sig_fault_type.value}")

@@ -71,6 +71,43 @@ begin = 100
 end   = 250
 
 # -----------------------------------------------------------------------------
+# Bit-level targeting
+# -----------------------------------------------------------------------------
+# By default a fault hits the WHOLE signal. Add `bit` (single bit) or
+# `bit_range` ([hi, lo]) to restrict it. They are mutually exclusive and must
+# fit inside `width`. These two live on the otherwise-unused `uut4` instance so
+# they don't clash with the combinations below (a signal path may only carry one
+# bit selection across the whole config).
+
+# Single bit: stick bit 5 of uut4's register high during cycles 100-250.
+# Emits `-bit-pos 5` -> callback fault_64_bitpos.
+[[simulation.fault_injection.targets]]
+name        = "count_reg_uut4_bit5"
+path        = "tb_counter.uut4.cut.count_reg"
+sv_type     = "logic"
+width       = 64
+fault_types = ["stuck_at_1"]
+bit         = 5
+
+[[simulation.fault_injection.targets.time_windows]]
+begin = 100
+end   = 250
+
+# Bit range: flip bits [15:8] of uut4's output during cycles 100-250.
+# Emits `-bit-range "15:8"` -> callback fault_64_bitrange.
+[[simulation.fault_injection.targets]]
+name        = "count_out_uut4_byte1"
+path        = "tb_counter.uut4.cut.count"
+sv_type     = "logic"
+width       = 64
+fault_types = ["bit_flip"]
+bit_range   = [15, 8]
+
+[[simulation.fault_injection.targets.time_windows]]
+begin = 100
+end   = 250
+
+# -----------------------------------------------------------------------------
 # Multi-signal combinations
 # -----------------------------------------------------------------------------
 # A combination faults SEVERAL signals in ONE run, each with its own fault type.
@@ -87,7 +124,7 @@ name = "dual_counter_corruption"
 time_windows = [{ begin = 150, end = 300 }]
 signals = [
     { path = "tb_counter.uut.cut.count_reg",  fault_type = "bit_flip" },
-    { path = "tb_counter.uut1.cut.count_reg", fault_type = "stuck_at_1", width = 64, sv_type = "logic" },
+    { path = "tb_counter.uut1.cut.count", fault_type = "stuck_at_1", width = 64, sv_type = "logic" },
 ]
 
 # A second combination demonstrating STAGGERED timing: each signal faults in its
@@ -96,7 +133,7 @@ signals = [
 name = "staggered_counters"
 signals = [
     { path = "tb_counter.uut2.cut.count_reg", fault_type = "bit_flip",   width = 64, sv_type = "logic", time_windows = [{ begin = 100, end = 200 }] },
-    { path = "tb_counter.uut3.cut.count_reg", fault_type = "stuck_at_0", width = 64, sv_type = "logic", time_windows = [{ begin = 400, end = 600 }] },
+    { path = "tb_counter.uut3.cut.count", fault_type = "stuck_at_0", width = 64, sv_type = "logic", time_windows = [{ begin = 400, end = 600 }] },
 ]
 
 [output]

@@ -2,8 +2,8 @@
 
 A complete, runnable Verminator example. It exercises most of the framework in one
 config: single-signal targets, multi-signal combinations, width/sv_type
-inheritance, combination-level and per-signal time windows, FST waveforms, and the
-`cpp_driven` testbench mode.
+inheritance, combination-level and per-signal time windows, bit-level targeting
+(`bit` / `bit_range`), FST waveforms, and the `cpp_driven` testbench mode.
 
 ---
 
@@ -141,9 +141,41 @@ signals = [
 ]
 ```
 
+### Bit-level targeting
+
+By default a fault hits the **whole** signal. Add `bit` (a single bit) or
+`bit_range` (`[hi, lo]`) to restrict it to part of the signal — the two are
+mutually exclusive and must fit inside `width`. This example puts both on the
+otherwise-unused `uut4` instance:
+
+```toml
+# Single bit: hold bit 5 of uut4's register high during 100–250.
+[[simulation.fault_injection.targets]]
+name        = "count_reg_uut4_bit5"
+path        = "tb_counter.uut4.cut.count_reg"
+sv_type     = "logic"
+width       = 64
+fault_types = ["stuck_at_1"]
+bit         = 5                 # -> -bit-pos 5,  callback fault_64_bitpos
+
+# Bit range: flip bits [15:8] of uut4's output during 100–250.
+[[simulation.fault_injection.targets]]
+name        = "count_out_uut4_byte1"
+path        = "tb_counter.uut4.cut.count"
+sv_type     = "logic"
+width       = 64
+fault_types = ["bit_flip"]
+bit_range   = [15, 8]           # -> -bit-range "15:8",  callback fault_64_bitrange
+```
+
+A signal path may carry **only one** bit selection across the whole config
+(that's why these sit on `uut4`, clear of the combinations above). Whole-signal
+targets emit no `-bit-pos`/`-bit-range` at all, so their callback keeps the
+plain `fault_<width>` signature.
+
 ### Resulting campaign
 
-The config above produces **6 fault runs** plus the golden run:
+The config above produces **8 fault runs** plus the golden run:
 
 | Run | Type | What it faults |
 |---|---|---|
@@ -151,8 +183,10 @@ The config above produces **6 fault runs** plus the golden run:
 | `run_0001` | single | `uut.count_reg` stuck_at_1, 100–250 |
 | `run_0002` | single | `uut.count_reg` bit_flip, 100–250 |
 | `run_0003` | single | `uut1.count` bit_flip, 100–250 |
-| `run_0004` | combo | `uut.count_reg` bit_flip + `uut1.count_reg` stuck_at_1, both 150–300 |
-| `run_0005` | combo | `uut2.count_reg` bit_flip 100–200 + `uut3.count_reg` stuck_at_0 400–600 |
+| `run_0004` | single | `uut4.count_reg` **bit 5** stuck_at_1, 100–250 |
+| `run_0005` | single | `uut4.count` **bits [15:8]** bit_flip, 100–250 |
+| `run_0006` | combo | `uut.count_reg` bit_flip + `uut1.count_reg` stuck_at_1, both 150–300 |
+| `run_0007` | combo | `uut2.count_reg` bit_flip 100–200 + `uut3.count_reg` stuck_at_0 400–600 |
 
 You can see this exact breakdown yourself with `--dry-run`.
 
