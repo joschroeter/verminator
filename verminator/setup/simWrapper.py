@@ -186,7 +186,7 @@ def _render_run_one(top: str, cfg: VerminatorConfig, layout: RunLayout) -> list[
         "    {",
         "        size_t i = 0;",
         "        for (const auto& h : hooks) {",
-        "            dut->DPIHOOK_CASE_ID = h.case_id;",
+        "            dut->DPIHOOK_CASE_ID[i] = h.case_id;",
         "            for (size_t j = 0; j < h.path.size(); j++)",
         "                dut->DPIHOOK_PATH[i][j] = h.path[j];",
         "            i++;",
