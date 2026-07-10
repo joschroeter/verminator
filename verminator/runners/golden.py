@@ -276,6 +276,10 @@ def _build_verilating_cmd(
         "-Mdir", str(layout.golden_build),
         "--top-module", hw.top_module,
     ]
+    # User-provided Verilator flags, same as the hooked build. Needed e.g.
+    # for file lists (-f manifest.flist), include dirs and defines of larger
+    # designs.
+    cmd.extend(hw.verilator_flags)
     for vlt in hw.vlt_files:
         cmd.append(str(vlt))
     for src in hw.design_files:
