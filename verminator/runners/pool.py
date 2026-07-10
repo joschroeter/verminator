@@ -130,6 +130,10 @@ def _execute_run(
             cwd=run_dir,
             capture_output=True,
             text=True,
+            # Faulted firmware regularly emits non-UTF-8 garbage on stdout
+            # (e.g. corrupted print peripheral writes) — never let that kill
+            # the run bookkeeping.
+            errors="replace",
             timeout=timeout,
         )
         wall = time.time() - t_start
@@ -164,6 +168,7 @@ def _execute_golden(binary: Path, golden_dir: Path, timeout: int) -> RunResult:
             cwd=golden_dir,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
         )
         wall = time.time() - t_start
