@@ -60,8 +60,7 @@ Results land in a structured directory:
 
 - **Python 3.11+** (uses `tomllib`)
 - **Verilator** built with the Verminator DPI instrumentation extension —
-  get it here: **[Verminator Verilator fork](https://gitlab.lrz.de/aemy/fault-injection/verilator/-/tree/refactor-2pass-approach?ref_type=heads)**
-  (replace with the actual repository URL)
+  get it here: **[Verilator draft PR](https://github.com/joschroeter/verilator_js/pull/1)**
 - Python packages: `pydantic`, `typer`
 
 Verminator finds Verilator in this order:
@@ -75,7 +74,7 @@ Verminator finds Verilator in this order:
 ## Installation
 
 ```bash
-git clone https://github.com/<you>/verminator.git
+git clone https://github.com/hm-aemy/verminator
 cd verminator
 python -m venv .venv && source .venv/bin/activate
 pip install -e .
