@@ -298,6 +298,7 @@ def run(
     # Step 4: Sim Campaign
     # -----------------------------------------------------------------------
     typer.echo("\n[4/4] Running simulation campaign ...")
+    campaign.save(layout)
     campaign_result = run_campaign(
         cfg, layout, campaign, hooked_result,
         max_workers=jobs,

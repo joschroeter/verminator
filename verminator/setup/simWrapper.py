@@ -64,9 +64,11 @@ def _trace_include(fmt: WaveformFormat) -> str:
 def _sim_body(cfg: VerminatorConfig, wf_enabled: bool, indent: str = "    ") -> list[str]:
     """The simulation driving statements for one run."""
     if cfg.simulation.tb_mode == TbMode.SV_DRIVEN:
+        dump = ["#if VM_TRACE", f"{indent}    tracep->dump(ctx->time());", "#endif"] if wf_enabled else []
         return [
             f"{indent}while (VL_LIKELY(!ctx->gotFinish())) {{",
             f"{indent}    dut->eval();",
+            *dump,
             f"{indent}    if (!dut->eventsPending()) break;",
             f"{indent}    ctx->time(dut->nextTimeSlot());",
             f"{indent}}}",
