@@ -5,12 +5,19 @@ Generates the instrumentation .vlt file for the Verilator DPI extension.
 
 Each UNIQUE signal path (across all targets and combinations) gets exactly
 ONE ``insert_dpihook`` directive. The callback name encodes only the signal
-width (e.g. ``fault_64``). The fault type and case selection happen at
-runtime via ``DPIHOOK_CASE_ID`` set per hook in sim_main.cpp.
+width and type class (e.g. ``fault_64``, ``fault_8_bit``, ``fault_int``). The
+fault type and case selection happen at runtime via ``DPIHOOK_CASE_ID`` set per
+hook in sim_main.cpp.
 
 Because a signal can appear in several effects (different fault_types) and in
 combinations, the .vlt is derived from the campaign's unique paths – not
 directly from the config targets.
+
+The directive carries no bit selection. The Verilator DPI-hook extension hands
+the callback the WHOLE signal value and takes a whole value back, so which bits
+a fault touches is decided in faultModel.cpp (see ``faultModel._fault_mask``).
+An earlier extension revision accepted ``-bit-pos``/``-bit-range`` here; those
+options were removed upstream and emitting them is now a syntax error.
 
 Output
 ------
@@ -20,8 +27,8 @@ Example
 -------
     `verilator_config
 
-    insert_dpihook -callback "fault_64" -var "tb_counter.uut.cut.count_reg" -bit-range "63:0"
-    insert_dpihook -callback "fault_1"  -var "tb_counter.uut.cut.reset"     -bit-pos 0
+    insert_dpihook -callback "fault_64" -var "tb_counter.uut.cut.count_reg"
+    insert_dpihook -callback "fault_1"  -var "tb_counter.uut.cut.en"
 """
 
 from __future__ import annotations
@@ -30,7 +37,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from verminator.config.models import VerminatorConfig
+from verminator.config.models import SVType, VerminatorConfig
 from verminator.runners.campaign import Campaign
 from verminator.setup.output_layout import RunLayout
 
@@ -38,19 +45,21 @@ from verminator.setup.output_layout import RunLayout
 # ---------------------------------------------------------------------------
 # Callback name
 # ---------------------------------------------------------------------------
-_BIT_SHAPE_SUFFIX = {"whole": "", "pos": "_bitpos", "range": "_bitrange"}
+def get_callback_name(width: int, sv_type: SVType = SVType.LOGIC) -> str:
+    """Return the DPI callback name for a signal of this width and type.
 
-
-def get_callback_name(width: int, bit_shape: str = "whole") -> str:
-    """Return the DPI callback name for a signal.
-
-    The bit-selection shape is part of the name because it changes the callback
-    signature the Verilator DPI-hook extension generates (whole signal → no bit
-    args; -bit-pos → one bitPos arg; -bit-range → bitStartPos+bitEndPos). Signals
-    that share a width but differ in shape must therefore map to distinct C
-    functions, otherwise they would call the same symbol with incompatible ABIs.
+    The name encodes exactly what determines the callback signature the
+    extension generates: the width and the type class - 4-state vectors
+    (``fault_8``), 2-state vectors (``fault_8_bit``) and the integer atoms, which
+    are passed by value (``fault_int``). Signals that share a signature share one
+    C function. Bit selection does not appear here: every hook receives the whole
+    signal value, so it is decided per case regardless of which bits a fault targets.
     """
-    return f"fault_{width}{_BIT_SHAPE_SUFFIX[bit_shape]}"
+    if sv_type in (SVType.BYTE, SVType.SHORTINT, SVType.INT, SVType.LONGINT):
+        return f"fault_{sv_type.value}"
+    if sv_type == SVType.BIT:
+        return f"fault_{width}_bit"
+    return f"fault_{width}"
 
 
 # ---------------------------------------------------------------------------
@@ -93,21 +102,11 @@ class DpiHookEntry:
     """One ``insert_dpihook`` line in the generated .vlt file."""
     callback: str
     var: str
-    bit_pos: int | None = None
-    bit_range: tuple[int, int] | None = None
 
     def render(self) -> str:
-        parts = [
-            "insert_dpihook",
-            f'-callback "{self.callback}"',
-            f'-var "{self.var}"',
-        ]
-        if self.bit_pos is not None:
-            parts.append(f"-bit-pos {self.bit_pos}")
-        elif self.bit_range is not None:
-            hi, lo = self.bit_range
-            parts.append(f'-bit-range "{hi}:{lo}"')
-        return " ".join(parts)
+        return (
+            f'insert_dpihook -callback "{self.callback}" -var "{self.var}"'
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -131,33 +130,15 @@ def _build_hook_entries(campaign: Campaign) -> list[DpiHookEntry]:
     """
     Build one DpiHookEntry per UNIQUE signal path in the campaign.
 
-    The callback is fault_<width>. The fault type / case selection is done
-    at runtime via DPIHOOK_CASE_ID.
+    The callback is named by width and type class (see get_callback_name). The
+    fault type / case selection is done at runtime via DPIHOOK_CASE_ID.
     """
     entries: list[DpiHookEntry] = []
     for path in campaign.unique_paths():
-        width = campaign.width_for_path(path)
-        eff = campaign.effect_for_path(path)
-        shape = eff.bit_shape if eff is not None else "whole"
-        callback = get_callback_name(width, shape)
-
-        # Emit a bit selector ONLY when the config explicitly asked for one.
-        # A whole-signal injection carries no -bit-pos/-bit-range, so the
-        # extension generates the 3-argument callback (id, trigger, value) that
-        # faultModel.cpp matches. Emitting a spurious -bit-range would inject
-        # extra bitStartPos/bitEndPos arguments and shift the value argument.
-        bit_pos: int | None = None
-        bit_range: tuple[int, int] | None = None
-        if shape == "pos":
-            bit_pos = eff.bit
-        elif shape == "range":
-            bit_range = tuple(eff.bit_range)
-
+        effect = campaign.effect_for_path(path)
         entries.append(DpiHookEntry(
-            callback=callback,
+            callback=get_callback_name(effect.width, effect.sv_type),
             var=path,
-            bit_pos=bit_pos,
-            bit_range=bit_range,
         ))
     return entries
 

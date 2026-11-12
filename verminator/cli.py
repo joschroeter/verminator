@@ -5,17 +5,17 @@ Command-line entrypoint.
  
 Usage
 -----
-    verminator run verminator.toml
-    verminator run verminator.toml --dry-run
-    verminator run verminator.toml --output-dir /tmp/my_run
-    verminator run verminator.toml --list-signals
-    verminator run verminator.toml --debug
-    verminator run verminator.toml --list-random-signals
-    verminator run verminator.toml --random-signals 5
-    verminator run verminator.toml --random-mix 6 --all-signals
-    verminator run verminator.toml --fill-signals 50
-    verminator run verminator.toml --jobs 4
-    verminator validate verminator.toml
+    verminator run verminatorConfig.toml
+    verminator run verminatorConfig.toml --dry-run
+    verminator run verminatorConfig.toml --output-dir /tmp/my_run
+    verminator run verminatorConfig.toml --list-signals
+    verminator run verminatorConfig.toml --debug
+    verminator run verminatorConfig.toml --list-random-signals
+    verminator run verminatorConfig.toml --random-signals 5
+    verminator run verminatorConfig.toml --random-mix 6 --all-signals
+    verminator run verminatorConfig.toml --fill-signals 50
+    verminator run verminatorConfig.toml --jobs 4
+    verminator validate verminatorConfig.toml
     verminator example <name>
 """
 
@@ -34,7 +34,12 @@ from verminator.config.loader import load_config
 from verminator.config.models import VerminatorConfig
 from verminator.setup.output_layout import RunLayout
 from verminator.runners.campaign import build_campaign
-from verminator.runners.golden import verilate_golden, extract_injectable_signals, find_netlist_json
+from verminator.runners.golden import (
+    verilate_golden,
+    extract_injectable_signals,
+    find_netlist_json,
+    path_resolver,
+)
 from verminator.runners.hooked import build_hooked
 from verminator.runners.pool import run_campaign
 from verminator.runners.randomSelect import (
@@ -251,6 +256,20 @@ def run(
         typer.echo(f"[verminator] Campaign      : {campaign.summary()}")
         typer.echo()
 
+    # Resolve each hook's runtime DPIHOOK_PATH tokens from the netlist. This is
+    # the single authoritative source: a source path (top.uut.u.a) can only be
+    # split into instance hops vs. a struct-member / generate leaf token with
+    # the netlist's node types, not by a plain dot split. Hooks whose path is
+    # not enumerated (e.g. a hand-written whole-array target) keep the naive
+    # fallback in Hook.path_parts.
+    if campaign is not None:
+        netlist = golden_result.netlist_file or find_netlist_json(layout.golden_build)
+        if netlist is not None:
+            resolve = path_resolver(netlist)
+            for run in campaign:
+                for hook in run.hooks:
+                    hook.bind_tokens = resolve(hook.path)
+
     # -----------------------------------------------------------------------
     # Step 2: Generate
     # -----------------------------------------------------------------------
@@ -307,7 +326,7 @@ def run(
 def validate(
     config: Path = typer.Argument(
         ...,
-        help="Path to verminator.toml",
+        help="Path to verminatorConfig.toml",
         exists=True,
         readable=True,
     ),
@@ -332,7 +351,7 @@ def example(
     # Placehodler - will resolve examples shipped with the package
     typer.echo(f"[verminator] Running example: {name}")
     if debug:
-        typer.echo(f"[debug] Would look for examples/<{name}>/verminator.toml")
+        typer.echo(f"[debug] Would look for examples/<{name}>/verminatorConfig.toml")
     typer.echo("(not yet implemented)")
 
 # ---------------------------------------------------------------------------
@@ -563,7 +582,7 @@ def _list_signals(cfg: VerminatorConfig, layout: RunLayout, golden_result, debug
         parts = s.path.split(".")
         parent = ".".join(parts[:-1])
         name = parts[-1]
-        groups[parent].append((name, s.dtype, s.width))
+        groups[parent].append((name, s.dtype, s.width, s.kind, s.bind_tokens))
 
     typer.echo()
     typer.secho(f"  Injectable signals ({len(signals)} found in design):", bold=True)
@@ -572,9 +591,11 @@ def _list_signals(cfg: VerminatorConfig, layout: RunLayout, golden_result, debug
     for parent, sigs in groups.items():
         typer.echo()
         typer.secho(f"  {parent}", bold=True)
-        for i, (name, dtype, width) in enumerate(sigs):
+        for i, (name, dtype, width, kind, bind) in enumerate(sigs):
             connector = "└──" if i == len(sigs) - 1 else "├──"
-            typer.echo(f"  {connector} {name:<16} {dtype:<8} [{width:>2}]")
+            bind_str = "[" + ", ".join(bind) + "]"
+            typer.echo(f"  {connector} {name:<16} {dtype:<8} [{width:>2}]  "
+                       f"({kind}) bind={bind_str}")
  
     typer.echo()
 

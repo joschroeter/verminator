@@ -63,7 +63,7 @@ from verminator.setup.output_layout import RunLayout
 @dataclass
 class FaultEffect:
     """
-    A unique (path, fault_type, time_windows) effect.
+    A unique (path, fault_type, time_windows, bit, bit_range) effect.
 
     Each effect is one switch-case in faultModel.cpp, addressed by case_id.
     """
@@ -80,7 +80,7 @@ class FaultEffect:
 
     @property
     def bit_shape(self) -> str:
-        """'whole', 'pos' or 'range' – determines the DPI callback signature."""
+        """'whole', 'pos' or 'range' – selects the mask the fault case applies."""
         if self.bit is not None:
             return "pos"
         if self.bit_range is not None:
@@ -110,10 +110,13 @@ class Hook:
     """One DPI hook: a signal path bound to an effect's case_id."""
     path: str
     case_id: int
+    bind_tokens: list[str] | None = None
 
     @property
     def path_parts(self) -> list[str]:
-        """Hierarchy parts without the top module (e.g. ['uut','cut','count_reg'])."""
+        """Runtime path tokens without the top module (e.g. ['uut','cut','count_reg'])."""
+        if self.bind_tokens is not None:
+            return self.bind_tokens
         return self.path.split(".")[1:]
 
     def to_dict(self) -> dict:
@@ -240,9 +243,9 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
            each with a single hook.
         2. Combinations → one run each, with one hook per signal.
 
-    Effects are deduplicated: the same (path, fault_type, time_windows)
-    always maps to the same case_id, whether it comes from a target or a
-    combination signal.
+    Effects are deduplicated: the same (path, fault_type, time_windows,
+    bit, bit_range) always maps to the same case_id, whether it comes from
+    a target or a combination signal.
 
     Raises
     ------
@@ -280,9 +283,6 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
 
     effects: list[FaultEffect] = []
     effect_index: dict[tuple, FaultEffect] = {}
-    # Remember the (bit, bit_range) selection chosen for each path so conflicting
-    # selections for the same signal are rejected.
-    path_bitsel: dict[str, tuple[int | None, tuple[int, int] | None]] = {}
 
     def get_or_create_effect(
         path: str,
@@ -294,19 +294,14 @@ def build_campaign(cfg: VerminatorConfig) -> Campaign:
         bit: int | None = None,
         bit_range: tuple[int, int] | None = None,
     ) -> FaultEffect:
-        # A signal path must use ONE consistent bit selection everywhere (it maps
-        # to a single DPI hook). Reject conflicting selections across targets /
-        # combination signals for the same path.
-        prev = path_bitsel.get(path)
-        if prev is not None and prev != (bit, bit_range):
-            raise ValueError(
-                f"signal '{path}' is injected with conflicting bit selections "
-                f"{prev} and {(bit, bit_range)}; a signal can only have one "
-                f"bit / bit_range selection across all targets and combinations."
-            )
-        path_bitsel[path] = (bit, bit_range)
-
-        key = (path, fault_type, _window_key(windows))
+        # One signal path may carry SEVERAL bit selections. The .vlt hook is
+        # bit-agnostic (it hands over the whole value) and each case_id applies
+        # its own mask in faultModel.cpp, so a whole-signal flip and a single-bit
+        # flip on the same signal are simply two cases of one callback. The bit
+        # selection is therefore part of the effect identity, not a per-path
+        # property - it must be in the dedup key, otherwise two effects that
+        # differ only in their selection would collapse into one.
+        key = (path, fault_type, _window_key(windows), bit, bit_range)
         if key in effect_index:
             return effect_index[key]
         eff = FaultEffect(

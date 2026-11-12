@@ -5,22 +5,35 @@ Generates ``faultModel.cpp`` from the campaign's FaultEffects.
 
 Structure
 ---------
-One C function per unique signal width: ``fault_<width>``.
-The ``id`` parameter is the effect's ``case_id``. Each case applies one
-(signal, fault_type, time_windows) effect.
+One C function per unique callback signature, i.e. signal width and type class:
+``fault_<width>`` (4-state), ``fault_<width>_bit`` (2-state), ``fault_int`` etc.
+(integer atoms). The ``id`` parameter is the effect's ``case_id``. Each case
+applies one (signal, fault_type, time_windows) effect.
 
 Because case_ids are globally unique across the whole campaign, a given
-fault_<width> function only ever receives the case_ids of effects whose
-signals have that width.
+function only ever receives the case_ids of effects whose signals share its
+signature.
 
 C type mapping
 --------------
-    width 1       -> return int,      input svBit x  (by value)
-    width 2-8     -> return uint8_t,  input const uint8_t x
-    width 9-16    -> return uint16_t, input const uint16_t x
-    width 17-32   -> return uint32_t, input const uint32_t x
-    width 33-64   -> return uint64_t, input const uint64_t x
-    width > 64    -> not supported (raises ValueError)
+Mirrors what the Verilator DPI-hook extension actually emits (measured against
+the generated ``*__Dpi.h``, not assumed):
+
+    logic/reg/wire  1      -> svBit      f(int, svBit, svLogic)
+    logic/reg/wire  2-8    -> char       f(int, svBit, const svLogicVecVal*)
+    logic/reg/wire  9-16   -> short      f(int, svBit, const svLogicVecVal*)
+    logic/reg/wire  17-32  -> int        f(int, svBit, const svLogicVecVal*)
+    logic/reg/wire  33-64  -> long long  f(int, svBit, const svLogicVecVal*)
+    bit             2-32   -> char/short/int, value is const svBitVecVal*
+    byte/shortint/int/longint -> same C type, passed by value
+    width > 64             -> void f(<vec>* result, int, svBit, const <vec>*),
+                              <vec> = svLogicVecVal (4-state) / svBitVecVal (bit)
+
+Bit selection
+-------------
+The .vlt carries no bit selection; every hook receives the whole signal value.
+A fault therefore applies its own mask (see ``_fault_mask``), which makes
+whole-signal, single-bit and bit-range injection one code path.
 
 Output
 ------
@@ -68,6 +81,25 @@ class CTypeInfo:
     conv_line: str | None = None
 
 
+def _packed_return_type(width: int) -> str:
+    """C return type Verilator gives a packed vector of this width.
+
+    Verilator narrows a packed return to the smallest standard C integer that
+    holds it, so a 4-bit signal returns ``char`` - NOT ``int``. Getting this
+    wrong produces a silently mismatched ABI, because C++ links the callback by
+    name only.
+    """
+    if width == 1:
+        return "svBit"
+    if width <= 8:
+        return "char"
+    if width <= 16:
+        return "short"
+    if width <= 32:
+        return "int"
+    return "long long"
+
+
 def resolve_c_type(sv_type: SVType, width: int) -> CTypeInfo:
     """Resolve C return type + value access matching the DPI-hook ABI.
 
@@ -81,9 +113,13 @@ def resolve_c_type(sv_type: SVType, width: int) -> CTypeInfo:
     generated wrapper instead of receiving a raw pointer where it expects a value.
     """
     if width > 64:
-        raise ValueError(f"Signal width {width} > 64 bits is not yet supported.")
+        raise ValueError(
+            f"Signal width {width} > 64 bits has no return-value form: the "
+            f"extension emits a void callback with a leading result pointer for it "
+            f"(see _generate_wide_function)."
+        )
 
-    # Integer atom types: passed by value.
+    # Integer atom types: passed by value, return type == parameter type.
     if sv_type == SVType.BYTE:
         return CTypeInfo("char", "char x", "((uint64_t)(uint8_t)x)")
     if sv_type == SVType.SHORTINT:
@@ -93,7 +129,7 @@ def resolve_c_type(sv_type: SVType, width: int) -> CTypeInfo:
     if sv_type == SVType.LONGINT:
         return CTypeInfo("long long", "long long x", "((uint64_t)x)")
 
-    ret = "long long" if width > 32 else "int"
+    ret = _packed_return_type(width)
 
     # Width-1 signals cross as a scalar (svLogic/svBit), by value.
     if width == 1:
@@ -116,27 +152,29 @@ def resolve_c_type(sv_type: SVType, width: int) -> CTypeInfo:
     return CTypeInfo(ret, param, "xv", conv)
 
 
-def _bit_params(bit_shape: str) -> str:
-    """DPI bit-position parameters the extension inserts before the value.
-
-    Must mirror the .vlt hook: whole-signal → none; -bit-pos → single ``bitPos``;
-    -bit-range → ``bitStartPos`` + ``bitEndPos``. Trailing separator included so
-    it slots straight into the signature.
-    """
-    if bit_shape == "pos":
-        return "int bitPos, "
-    if bit_shape == "range":
-        return "int bitStartPos, int bitEndPos, "
-    return ""
-
-
-def _stuck1_value(width: int) -> str:
-    """All-ones literal for stuck-at-1, correct for any width up to 64."""
-    if width == 1:
-        return "1"
-    if width == 64:
+def _ones(n: int) -> str:
+    """All-ones literal covering the low ``n`` bits."""
+    if n >= 64:
         return "(~0ULL)"
-    return f"((1ULL << {width}) - 1)"
+    return f"((1ULL << {n}) - 1)"
+
+
+def _fault_mask(effect: FaultEffect) -> str:
+    """Mask of the bits this effect targets.
+
+    The hook always hands over the whole signal, so the bit selection lives
+    here. Expressing all three shapes as a mask collapses them into one code
+    path: flip is ``^ mask``, stuck-at-0 is ``& ~mask``, stuck-at-1 is
+    ``| mask``. For a whole-signal effect the mask is every bit of the signal,
+    which reproduces the previous behaviour exactly.
+    """
+    if effect.bit is not None:
+        return f"(1ULL << {effect.bit})"
+    if effect.bit_range is not None:
+        hi, lo = effect.bit_range
+        ones = _ones(hi - lo + 1)
+        return ones if lo == 0 else f"({ones} << {lo})"
+    return _ones(effect.width)
 
 
 # ---------------------------------------------------------------------------
@@ -157,18 +195,27 @@ def _time_condition(windows: list) -> str | None:
 # ---------------------------------------------------------------------------
 def _case_body(effect: FaultEffect, c_type: CTypeInfo, indent: str = "        ") -> list[str]:
     xval = c_type.value_expr
+    ret = c_type.return_type
+    mask = _fault_mask(effect)
     time_cond = _time_condition(effect.time_windows)
     lines: list[str] = []
 
+    scope = {
+        "whole": "whole signal",
+        "pos": f"bit {effect.bit}",
+        "range": f"bits [{effect.bit_range[0]}:{effect.bit_range[1]}]"
+        if effect.bit_range else "",
+    }[effect.bit_shape]
+
     if effect.fault_type == FaultType.STUCK_AT_0:
-        effect_stmt = "return 0;"
-        comment = "// Stuck-at-0"
+        faulted = f"({xval}) & ~{mask}"
+        comment = f"// Stuck-at-0, {scope}"
     elif effect.fault_type == FaultType.STUCK_AT_1:
-        effect_stmt = f"return {_stuck1_value(effect.width)};"
-        comment = "// Stuck-at-1"
+        faulted = f"({xval}) | {mask}"
+        comment = f"// Stuck-at-1, {scope}"
     elif effect.fault_type == FaultType.BIT_FLIP:
-        effect_stmt = f"return ~({xval});"
-        comment = "// Bit-flip"
+        faulted = f"({xval}) ^ {mask}"
+        comment = f"// Bit-flip, {scope}"
     else:
         # FaultType.RANDOM is resolved to a concrete type in build_campaign,
         # so nothing unresolved should ever reach code generation. Fail loudly
@@ -180,37 +227,115 @@ def _case_body(effect: FaultEffect, c_type: CTypeInfo, indent: str = "        ")
             f"FaultType.RANDOM must be resolved before code generation."
         )
 
+    # The cast is explicit because Verilator narrows a packed return to the
+    # smallest C integer that holds it (a 4-bit signal returns char), and the
+    # mask arithmetic above is done in uint64_t.
+    faulted_stmt = f"return static_cast<{ret}>({faulted});"
+    passthrough = f"return static_cast<{ret}>({xval});"
+
     lines.append(f"{indent}{comment}")
     if time_cond:
         lines.append(f"{indent}if ({time_cond}) {{")
-        lines.append(f"{indent}    {effect_stmt}")
+        lines.append(f"{indent}    {faulted_stmt}")
         lines.append(f"{indent}}} else {{")
-        lines.append(f"{indent}    return {xval};")
+        lines.append(f"{indent}    {passthrough}")
         lines.append(f"{indent}}}")
     else:
-        lines.append(f"{indent}{effect_stmt}")
+        lines.append(f"{indent}{faulted_stmt}")
 
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Wide (> 64 bit) callbacks
+# ---------------------------------------------------------------------------
+def _word_masks(effect: FaultEffect, width: int) -> list[int]:
+    """The fault mask of ``effect`` split into 32-bit words, least significant first."""
+    if effect.bit is not None:
+        mask = 1 << effect.bit
+    elif effect.bit_range is not None:
+        hi, lo = effect.bit_range
+        mask = ((1 << (hi - lo + 1)) - 1) << lo
+    else:
+        mask = (1 << width) - 1
+    return [(mask >> (32 * w)) & 0xFFFFFFFF for w in range((width + 31) // 32)]
+
+
+def _generate_wide_function(width: int, effects: list[FaultEffect]) -> list[str]:
+    """Render one fault_<width> function for a signal wider than 64 bits.
+
+    Such a value cannot be returned, so the extension declares the callback as
+    ``void cb(<vec>* result, int id, svBit trigger, const <vec>* value)``, with
+    ``<vec>`` = svLogicVecVal for 4-state and svBitVecVal for 2-state types
+    (measured against the generated ``*__Dpi.h``). The body copies the value into
+    ``result`` and the active case applies its mask word by word.
+    """
+    fourstate = effects[0].sv_type in _FOURSTATE
+    vec = "svLogicVecVal" if fourstate else "svBitVecVal"
+    words = (width + 31) // 32
+    callback = get_callback_name(width, effects[0].sv_type)
+
+    lines = [
+        f'extern "C" void {callback}({vec}* result, int id, svBit trigger, const {vec}* x) {{',
+        "    (void)trigger;",
+        f"    for (int w = 0; w < {words}; ++w) result[w] = x[w];  // unfaulted value",
+        "    switch (id)",
+        "    {",
+    ]
+    for eff in effects:
+        if eff.fault_type not in (FaultType.STUCK_AT_0, FaultType.STUCK_AT_1, FaultType.BIT_FLIP):
+            raise ValueError(
+                f"Cannot generate faultModel.cpp for fault_type '{eff.fault_type.value}' "
+                f"(path '{eff.path}'): expected bit_flip/stuck_at_0/stuck_at_1."
+            )
+        lines.append(f"    case {eff.case_id}:")
+        lines.append(f"        // case {eff.case_id}: {eff.path} - {eff.fault_type.value}")
+        time_cond = _time_condition(eff.time_windows)
+        indent = "            " if time_cond else "        "
+        if time_cond:
+            lines.append(f"        if ({time_cond}) {{")
+        for w, m in enumerate(_word_masks(eff, width)):
+            if not m:
+                continue
+            word = f"result[{w}].aval" if fourstate else f"result[{w}]"
+            if eff.fault_type == FaultType.BIT_FLIP:
+                lines.append(f"{indent}{word} ^= 0x{m:08x}U;")
+            elif eff.fault_type == FaultType.STUCK_AT_0:
+                lines.append(f"{indent}{word} &= ~0x{m:08x}U;")
+            else:
+                lines.append(f"{indent}{word} |= 0x{m:08x}U;")
+            if fourstate and eff.fault_type != FaultType.BIT_FLIP:
+                # A stuck bit has a defined value, also where the input was X/Z
+                lines.append(f"{indent}result[{w}].bval &= ~0x{m:08x}U;")
+        if time_cond:
+            lines.append("        }")
+        lines.append("        break;")
+    lines += ["    default:", "        break;", "    }", "}"]
     return lines
 
 
 # ---------------------------------------------------------------------------
 # Function generation
 # ---------------------------------------------------------------------------
-def _generate_function(width: int, bit_shape: str, effects: list[FaultEffect]) -> list[str]:
-    """Render one fault_<width>[_bitpos|_bitrange] function.
+def _generate_function(width: int, effects: list[FaultEffect]) -> list[str]:
+    """Render one fault_<width> (or fault_<width>_bit / fault_int ...) function.
 
-    Covers all effects that share the same width AND bit-selection shape (they
-    share one DPI callback symbol and therefore one signature).
+    Covers every effect on a signal of this width and type class - they all
+    share one DPI callback symbol and therefore one signature. Which bits each
+    effect touches is decided per case, not per symbol.
     """
+    if width > 64:
+        return _generate_wide_function(width, effects)
     c_type = resolve_c_type(effects[0].sv_type, width)
-    callback = get_callback_name(width, bit_shape)
+    callback = get_callback_name(width, effects[0].sv_type)
 
     signature = (
         f'extern "C" {c_type.return_type} {callback}'
-        f"(int id, svBit trigger, {_bit_params(bit_shape)}{c_type.value_param})"
+        f"(int id, svBit trigger, {c_type.value_param})"
     )
 
     lines = [signature + " {"]
+    lines.append("    (void)trigger;")
     if c_type.conv_line:
         lines.append(f"    {c_type.conv_line}")
     lines.append("    switch (id)")
@@ -223,7 +348,7 @@ def _generate_function(width: int, bit_shape: str, effects: list[FaultEffect]) -
         lines.append("        break;")
 
     lines.append("    default:")
-    lines.append(f"        return {c_type.value_expr};")
+    lines.append(f"        return static_cast<{c_type.return_type}>({c_type.value_expr});")
     lines.append("    }")
     lines.append("}")
     return lines
@@ -232,21 +357,22 @@ def _generate_function(width: int, bit_shape: str, effects: list[FaultEffect]) -
 # ---------------------------------------------------------------------------
 # Full file generation
 # ---------------------------------------------------------------------------
-def _render_fault_model(campaign: Campaign) -> str:
-    # Group by (width, bit_shape): each pair is one DPI callback symbol with its
-    # own signature. Sorted so 'whole' comes before the bit-selected variants.
+def _render_fault_model(campaign: Campaign, top: str) -> str:
+    # Group by callback: each width + type class is one DPI callback symbol with
+    # its own signature. Bit selection does not split the grouping - the hook
+    # always carries the whole value and each case masks what it needs.
     by_callback: dict[tuple[int, str], list[FaultEffect]] = defaultdict(list)
     for eff in campaign.effects:
-        by_callback[(eff.width, eff.bit_shape)].append(eff)
+        by_callback[(eff.width, get_callback_name(eff.width, eff.sv_type))].append(eff)
 
     lines: list[str] = [
         "// faultModel.cpp",
         "// Generated by Verminator - do not edit manually.",
         "//",
-        "// One function per (signal width, bit-selection shape):",
-        "//   fault_<width>          - whole signal (value: svLogicVecVal*/scalar)",
-        "//   fault_<width>_bitpos   - single bit   (adds int bitPos)",
-        "//   fault_<width>_bitrange - bit range    (adds int bitStartPos, bitEndPos)",
+        "// One function per signal width and type class: fault_<width>(id, trigger, value),",
+        "// fault_<width>_bit for 2-state vectors, fault_int etc. for integer atoms.",
+        "// The hook hands over the WHOLE signal value and takes a whole value",
+        "// back; each case masks the bits its fault targets.",
         "// The 'id' parameter is the effect case_id.",
         "// Each case applies one (signal, fault_type, time_windows) effect.",
         "",
@@ -254,10 +380,14 @@ def _render_fault_model(campaign: Campaign) -> str:
         "#include <verilated.h>",
         "#include <cstdint>",
         "",
+        "// The prototypes the extension generated: a callback below whose signature",
+        "// differs from them fails to compile instead of linking with a mismatched ABI.",
+        f'#include "V{top}__Dpi.h"',
+        "",
     ]
 
-    for width, shape in sorted(by_callback.keys()):
-        lines += _generate_function(width, shape, by_callback[(width, shape)])
+    for width, callback in sorted(by_callback.keys()):
+        lines += _generate_function(width, by_callback[(width, callback)])
         lines.append("")
 
     return "\n".join(lines)
@@ -295,7 +425,7 @@ def generate_fault_model(
         )
 
     try:
-        content = _render_fault_model(campaign)
+        content = _render_fault_model(campaign, cfg.input.hw.top_module)
     except ValueError as exc:
         return FaultModelResult(success=False, errors=[str(exc)])
 

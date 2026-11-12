@@ -52,6 +52,21 @@ class RandomSelection:
 # ---------------------------------------------------------------------------
 # Signal pool
 # ---------------------------------------------------------------------------
+_SVTYPE_BY_DTYPE = {"bit": SVType.BIT, "byte": SVType.BYTE, "shortint": SVType.SHORTINT,
+                    "int": SVType.INT, "longint": SVType.LONGINT}
+
+
+def _sv_type(sig: SignalInfo) -> SVType:
+    """The type that selects the callback ABI; 4-state types (logic, integer) are LOGIC."""
+    return _SVTYPE_BY_DTYPE.get(sig.dtype, SVType.LOGIC)
+
+
+def _is_clock_or_reset(path: str) -> bool:
+    """True for clock / reset nets, matched by leaf name (array index stripped)."""
+    base = path.rsplit(".", 1)[-1].split("[", 1)[0].lower()
+    return any(tok in base for tok in ("clk", "clock", "rst", "reset"))
+
+
 def build_signal_pool(
     signals: list[SignalInfo],
     rcfg: RandomConfig,
@@ -61,6 +76,10 @@ def build_signal_pool(
     Filter + order the injectable signals into a stable, deduplicated pool.
 
     - ``internal_only`` keeps only direction == NONE signals.
+    - clock and reset nets are always excluded: they are not realistic fault
+      targets and hooking a clock interacts badly with Verilator's clock scoping.
+    - signals of the top module itself are excluded: there it is usually the
+      testbench. They can still be configured as explicit targets.
     - ``exclude_paths`` removes paths already used (e.g. by config targets).
     - The result is sorted by path for deterministic, seed-stable sampling.
     """
@@ -68,6 +87,8 @@ def build_signal_pool(
     pool: list[SignalInfo] = []
     for s in signals:
         if rcfg.internal_only and s.direction.upper() != "NONE":
+            continue
+        if _is_clock_or_reset(s.path) or s.in_top:
             continue
         if s.path in exclude_paths or s.path in seen:
             continue
@@ -100,7 +121,7 @@ def _make_target(
     return FaultTarget(
         name=f"random_{sig.path.split('.')[-1]}",
         path=sig.path,
-        sv_type=SVType.LOGIC,
+        sv_type=_sv_type(sig),
         width=sig.width,
         fault_types=[fault_type],
         time_windows=[window],
@@ -128,7 +149,7 @@ def _make_combination(
             path=s.path,
             fault_type=rng.choice(rcfg.fault_types),
             width=s.width,
-            sv_type=SVType.LOGIC,
+            sv_type=_sv_type(s),
         )
         for s in chosen
     ]

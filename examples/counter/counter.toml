@@ -37,7 +37,7 @@ format      = "fst"
 output_file = "waves/golden.fst"
 
 [simulation.fault_injection]
-# Only "custom" is supported today: you list targets/combinations explicitly.
+# "custom": you list targets/combinations explicitly ("random" draws them).
 depth = "custom"
 
 # -----------------------------------------------------------------------------
@@ -75,12 +75,12 @@ end   = 250
 # -----------------------------------------------------------------------------
 # By default a fault hits the WHOLE signal. Add `bit` (single bit) or
 # `bit_range` ([hi, lo]) to restrict it. They are mutually exclusive and must
-# fit inside `width`. These two live on the otherwise-unused `uut4` instance so
-# they don't clash with the combinations below (a signal path may only carry one
-# bit selection across the whole config).
+# fit inside `width`. The selection never reaches the .vlt: each fault case
+# applies its own mask, so one signal path may carry several selections.
+# These two live on the otherwise-unused `uut4` instance.
 
 # Single bit: stick bit 5 of uut4's register high during cycles 100-250.
-# Emits `-bit-pos 5` -> callback fault_64_bitpos.
+# Mask 0x20 in the shared callback fault_64.
 [[simulation.fault_injection.targets]]
 name        = "count_reg_uut4_bit5"
 path        = "tb_counter.uut4.cut.count_reg"
@@ -94,7 +94,7 @@ begin = 100
 end   = 250
 
 # Bit range: flip bits [15:8] of uut4's output during cycles 100-250.
-# Emits `-bit-range "15:8"` -> callback fault_64_bitrange.
+# Mask 0xff00 in the shared callback fault_64.
 [[simulation.fault_injection.targets]]
 name        = "count_out_uut4_byte1"
 path        = "tb_counter.uut4.cut.count"
@@ -115,8 +115,8 @@ end   = 250
 #   * a combination-level time window (applies to all signals without their own)
 #   * width/sv_type INHERITANCE (count_reg of uut is a target above, so we may
 #     omit width/sv_type and let Verminator inherit them)
-#   * explicit width/sv_type (count_reg of uut1 is NOT a target, so it must
-#     declare them)
+#   * explicit width/sv_type (count of uut1 declares them inline; that always
+#     works, and a signal that is not a target must do it)
 
 [[simulation.fault_injection.combinations]]
 name = "dual_counter_corruption"

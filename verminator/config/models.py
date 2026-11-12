@@ -1,7 +1,7 @@
 """
 verminator.config.models
 ~~~~~~~~~~~~~~~~~~~~~~~~
-Pydantic models mirroring verminator.toml.
+Pydantic models mirroring verminatorConfig.toml.
 All fields map 1-to-1 to the TOML keys so that
 `model_validate(toml.load(...))` just works.
 """
@@ -215,20 +215,15 @@ def _validate_bitsel_bounds(
 
 def _validate_injectable_path(path: str) -> str:
     """
-    Reject top-level signals: only signals inside an instantiated submodule
-    are injectable. A top-level path has just two components
-    (``top_module.signal``); injectable paths are at least three deep
-    (``top_module.instance.[...].signal``).
-
-    The Verilator extension does not support injecting into top-module signals.
+    A signal path names the top module and at least the signal
+    (``top_module.signal``, ``top_module.instance.[...].signal``). Signals of the
+    top module itself are injectable too.
     """
     depth = len(path.split("."))
-    if depth < 3:
+    if depth < 2:
         raise ValueError(
-            f"signal path '{path}' is a top-level signal (depth {depth}); only "
-            f"signals inside instantiated submodules are injectable "
-            f"(e.g. 'top.instance.signal'). The Verilator extension does not "
-            f"support injecting into top-module signals."
+            f"signal path '{path}' must start with the top module and name a signal "
+            f"(e.g. 'top.signal' or 'top.instance.signal')."
         )
     return path
 
@@ -270,15 +265,15 @@ class FaultTarget(BaseModel):
     bit: int | None = Field(
         default=None,
         description=(
-            "Inject into this SINGLE bit index only (emits -bit-pos). Mutually "
-            "exclusive with bit_range. Omit both to inject the whole signal."
+            "Inject into this SINGLE bit index only. Mutually exclusive with "
+            "bit_range. Omit both to inject the whole signal."
         ),
     )
     bit_range: tuple[int, int] | None = Field(
         default=None,
         description=(
-            "Inject into this [hi, lo] bit range only (emits -bit-range). "
-            "Mutually exclusive with bit. Omit both to inject the whole signal."
+            "Inject into this [hi, lo] bit range only. Mutually exclusive with "
+            "bit. Omit both to inject the whole signal."
         ),
     )
 
@@ -325,15 +320,15 @@ class CombinationSignal(BaseModel):
     bit: int | None = Field(
         default=None,
         description=(
-            "Inject into this SINGLE bit index only (emits -bit-pos). Mutually "
-            "exclusive with bit_range. Omit both to inject the whole signal."
+            "Inject into this SINGLE bit index only. Mutually exclusive with "
+            "bit_range. Omit both to inject the whole signal."
         ),
     )
     bit_range: tuple[int, int] | None = Field(
         default=None,
         description=(
-            "Inject into this [hi, lo] bit range only (emits -bit-range). "
-            "Mutually exclusive with bit. Omit both to inject the whole signal."
+            "Inject into this [hi, lo] bit range only. Mutually exclusive with "
+            "bit. Omit both to inject the whole signal."
         ),
     )
 
@@ -536,7 +531,7 @@ class VerminatorConfig(BaseModel):
         import tomllib
         from verminator.config.models import VerminatorConfig
  
-        with open("verminator.toml", "rb") as f:
+        with open("verminatorConfig.toml", "rb") as f:
             cfg = VerminatorConfig.model_validate(tomllib.load(f))
     """
     input: InputConfig

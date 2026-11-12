@@ -1,7 +1,7 @@
 """
 verminator.config.loader
 ~~~~~~~~~~~~~~~~~~~~~~~~
-Loads and validates a verminator.toml file into a VerminatorConfig.
+Loads and validates a verminatorConfig.toml file into a VerminatorConfig.
 """
 
 from __future__ import annotations
